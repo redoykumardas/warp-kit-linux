@@ -1,7 +1,7 @@
 {
     "name": "warp-kit-linux",
-    "version": "1.1.0",
-    "description": "WARP Kit for OpenCode on Linux \u2014 reset free AI model usage limits with Cloudflare WARP. One-command installer, automatic route rotation on \"Free usage limit reached\", no API keys. Kali, Debian, Ubuntu.",
+    "version": "1.2.0",
+    "description": "WARP Kit for OpenCode on Linux \u2014 reset free AI model usage limits with Cloudflare WARP from OpenCode or the terminal (warpkit status/reset/on/off). One-command installer, automatic route rotation on \"Free usage limit reached\", no API keys. Kali, Debian, Ubuntu.",
     "license": "MIT",
     "author": "Redoy Kumar Das <redoykumar0@gmail.com>",
     "homepage": "https://github.com/redoykumardas/warp-kit-linux",
@@ -15,6 +15,7 @@
     "keywords": [
         "opencode",
         "opencode-plugin",
+        "warpkit",
         "cloudflare-warp",
         "warp",
         "warp-cli",
@@ -35,6 +36,9 @@
     ],
     "type": "module",
     "main": "./index.mjs",
+    "bin": {
+        "warpkit": "./bin/warpkit.mjs"
+    },
     "exports": {
         ".": "./index.mjs",
         "./tui": "./tui.tsx",
@@ -49,13 +53,14 @@
         "gui/locales/en.json",
         "gui/icons/*.svg",
         "tui.tsx",
+        "bin",
         "lib",
         "scripts",
         "README.md",
         "LICENSE"
     ],
     "scripts": {
-        "test": "node --test test/store.test.mjs test/warp.test.mjs test/warp-linux.test.mjs test/rescue.test.mjs"
+        "test": "node --test test/store.test.mjs test/warp.test.mjs test/warp-linux.test.mjs test/rescue.test.mjs test/warpkit-cli.test.mjs"
     },
     "dependencies": {
         "@opencode/plugin": "latest"

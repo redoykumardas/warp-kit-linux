@@ -6,6 +6,7 @@ set -euo pipefail
 
 REPO_URL="${WARPKIT_REPO_URL:-https://github.com/redoykumardas/warp-kit-linux.git}"
 INSTALL_DIR="${WARPKIT_INSTALL_DIR:-$HOME/.local/share/warp-kit-linux}"
+BIN_DIR="${WARPKIT_BIN_DIR:-$HOME/.local/bin}"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
 CONFIG_FILE="$CONFIG_DIR/opencode.json"
 PROXY_URL="http://127.0.0.1:40000"
@@ -16,8 +17,9 @@ usage() {
 WARP Kit quick installer (Linux: Kali / Debian / Ubuntu)
 
 Installs Cloudflare WARP, connects it in local proxy mode, installs the OpenCode
-plugin, adds it to opencode.json (with a backup), turns auto-reset on, adds the
-WARP proxy to shell startup files, and verifies the connection.
+plugin and the `warpkit` terminal command, adds the plugin to opencode.json
+(with a backup), turns auto-reset on, adds the WARP proxy to shell startup
+files, and verifies the connection.
 
 Usage:
   curl -fsSL https://raw.githubusercontent.com/redoykumardas/warp-kit-linux/main/scripts/quick-install-linux.sh | bash
@@ -25,6 +27,7 @@ Usage:
 
 Environment overrides:
   WARPKIT_INSTALL_DIR   plugin folder (default: ~/.local/share/warp-kit-linux)
+  WARPKIT_BIN_DIR       command folder (default: ~/.local/bin)
   WARPKIT_REPO_URL      git repo to clone (default: GitHub main)
 EOF
 }
@@ -89,6 +92,21 @@ else
   git clone --quiet "$REPO_URL" "$INSTALL_DIR"
 fi
 [ -f "$INSTALL_DIR/lib/warp.mjs" ] || die "Plugin files are incomplete in $INSTALL_DIR"
+
+# ---------------------------------------------------------------------------
+# 1b. Install the `warpkit` terminal command
+# ---------------------------------------------------------------------------
+log "Installing warpkit command to $BIN_DIR"
+mkdir -p "$BIN_DIR"
+if [ ! -f "$INSTALL_DIR/bin/warpkit.mjs" ]; then
+  warn "bin/warpkit.mjs not found in $INSTALL_DIR; skipping terminal command."
+elif [ -e "$BIN_DIR/warpkit" ] && [ ! -L "$BIN_DIR/warpkit" ]; then
+  warn "$BIN_DIR/warpkit already exists and is not a symlink; leaving it unchanged."
+else
+  chmod +x "$INSTALL_DIR/bin/warpkit.mjs" 2>/dev/null || true
+  ln -sfn "$INSTALL_DIR/bin/warpkit.mjs" "$BIN_DIR/warpkit"
+  log "Installed command: $BIN_DIR/warpkit"
+fi
 
 # ---------------------------------------------------------------------------
 # 2. Install / start Cloudflare WARP
@@ -191,20 +209,57 @@ export HTTPS_PROXY=\"\${HTTPS_PROXY:-$PROXY_URL}\"
 export WARP_KIT_PROXY=\"\${WARP_KIT_PROXY:-$PROXY_URL}\"
 export NO_PROXY=\"127.0.0.1,localhost,::1\"
 export no_proxy=\"\$NO_PROXY\"
+# Ensure every manual 'opencode' launch uses the WARP proxy.
+opencode() {
+  HTTP_PROXY=\"$PROXY_URL\" \\
+  HTTPS_PROXY=\"$PROXY_URL\" \\
+  WARP_KIT_PROXY=\"$PROXY_URL\" \\
+  NO_PROXY=\"127.0.0.1,localhost,::1\" \\
+  no_proxy=\"127.0.0.1,localhost,::1\" \\
+  command opencode \"\$@\"
+}
 $BLOCK_END"
+remove_proxy_block() {
+  local rc="$1" tmp
+  grep -qF "$BLOCK_START" "$rc" || return 0
+  tmp="$(mktemp)"
+  awk '
+    /^# >>> warp-kit proxy >>>$/ { skip = 1; next }
+    /^# <<< warp-kit proxy <<<$/ { skip = 0; next }
+    !skip { print }
+  ' "$rc" > "$tmp"
+  cat -- "$tmp" > "$rc"
+  rm -f -- "$tmp"
+}
 touched=0
 for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"; do
   [ -f "$rc" ] || continue
   touched=1
-  if ! grep -qF "$BLOCK_START" "$rc"; then
-    printf '\n%s\n' "$BLOCK" >> "$rc"
-    log "Updated $rc"
-  fi
+  remove_proxy_block "$rc"
+  printf '\n%s\n' "$BLOCK" >> "$rc"
+  log "Updated $rc"
 done
 if [ "$touched" -eq 0 ]; then
   printf '%s\n' "$BLOCK" > "$HOME/.profile"
   log "Created $HOME/.profile"
 fi
+
+# Make sure the terminal command folder is on PATH for new shells.
+PATH_BLOCK_START='# >>> warp-kit path >>>'
+PATH_BLOCK_END='# <<< warp-kit path <<<'
+PATH_BLOCK="$PATH_BLOCK_START
+case \":\$PATH:\" in
+  *\":$BIN_DIR:\"*) ;;
+  *) export PATH=\"$BIN_DIR:\$PATH\" ;;
+esac
+$PATH_BLOCK_END"
+for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"; do
+  [ -f "$rc" ] || continue
+  if ! grep -qF "$PATH_BLOCK_START" "$rc"; then
+    printf '\n%s\n' "$PATH_BLOCK" >> "$rc"
+    log "Added $BIN_DIR to PATH in $rc"
+  fi
+done
 
 # ---------------------------------------------------------------------------
 # 7. Verify
@@ -226,10 +281,12 @@ Done! WARP Kit is installed and connected.
 
 Next steps:
   1. Close and reopen OpenCode (or run /reload).
-  2. Open a new terminal so the WARP proxy environment is loaded.
-  3. Ask OpenCode: "Use warpkit_reset action=status"
-  4. When the free limit hits, ask: "Use warpkit_reset action=keys"
-     or let automatic reset handle it.
+  2. Open a new terminal so the WARP proxy environment and warpkit command load
+     (in an already-open terminal: source ~/.zshrc  or  source ~/.bashrc).
+  3. Try the terminal command: warpkit status
+  4. In OpenCode ask: "Use warpkit_reset action=status"
+  5. When the free limit hits, run: warpkit reset
+     or let automatic reset handle it (toggle with: warpkit off / warpkit on).
 
 Project: https://github.com/redoykumardas/warp-kit-linux
 EOF

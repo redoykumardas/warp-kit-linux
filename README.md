@@ -13,6 +13,9 @@ usage limits. When OpenCode says `Free usage limit reached`
 gets you a fresh route — without closing OpenCode and without waiting for the
 daily reset. Works on Kali, Debian, and Ubuntu.
 
+Control it from inside OpenCode or from any terminal with the `warpkit`
+command (`warpkit status`, `warpkit reset`, `warpkit on|off`).
+
 | 😩 Before | ⚡ After |
 | --- | --- |
 | `Free usage limit reached` → stop and wait | Fresh WARP route → keep working |
@@ -102,7 +105,8 @@ proxy settings load.
 4. Added the plugin to `~/.config/opencode/opencode.json` — and backed up your config first
 5. Turned **auto-reset ON**
 6. Added WARP proxy settings to your shell startup files
-7. Checked that WARP is **Connected** ✅
+7. Installed the `warpkit` command in `~/.local/bin` (and added it to your shell PATH)
+8. Checked that WARP is **Connected** ✅
 
 ---
 
@@ -118,17 +122,51 @@ Network: healthy
 Auto-reset: ON
 ```
 
-You can also ask OpenCode anytime:
+You can also check from a **new terminal**:
+
+```bash
+warpkit status
+```
+
+Or ask OpenCode anytime:
 
 ```text
 Use warpkit_reset action=status
 ```
 
-If it says `Status update: Connected`, you're good to go.
+If it says `Status update: Connected` and `Auto-reset: ON`, you're good to go.
 
 ---
 
 ## 🕹️ How to use it (the everyday part)
+
+### 💻 From any terminal — `warpkit`
+
+Open a new terminal after installing and run `warpkit`:
+
+| Command | What it does |
+| --- | --- |
+| `warpkit status` | Show WARP connection, service and auto-reset state |
+| `warpkit reset` | **Quick reset** — rotates WARP keys/route in place; OpenCode stays open |
+| `warpkit off` / `warpkit on` | Turn automatic reset off / on (takes effect immediately) |
+| `warpkit toggle` | Flip automatic reset; `warpkit auto` shows the current value |
+| `warpkit reset --full` | **Full reset** — fresh WARP registration (asks for sudo) |
+| `warpkit dry-run` | Preview what a full reset would do; changes nothing |
+| `warpkit apply --mode KeysOnly` | Apply a reset manually (`Full`, `KeysOnly`, `IdentityOnly`; needs sudo) |
+| `warpkit restore last` | Restore the latest WARP backup (or a backup id; needs sudo) |
+| `warpkit restart` | Close OpenCode, reset WARP, then reopen it (asks for confirmation; `--yes` skips) |
+| `warpkit doctor` | Check Node, WARP, OpenCode config and plugin setup |
+| `warpkit logs` | Show recent reset and auto-reset log lines (`--lines N`) |
+| `warpkit help` | Show all commands and options |
+
+```bash
+warpkit status      # connected? auto-reset on?
+warpkit reset       # quick in-place reset while OpenCode stays open
+warpkit off         # stop automatic resets
+warpkit on          # enable automatic resets again
+```
+
+> `warpkit on|off` only controls **auto-reset**. Prompt-pack injection has its own `/warpkit-auto` toggle inside OpenCode.
 
 ### 😴 The lazy way — recommended
 
@@ -136,7 +174,14 @@ If it says `Status update: Connected`, you're good to go.
 error appears, WARP Kit rotates WARP in the background and tries to keep your
 session going.
 
-Want to switch it off or on? Type inside OpenCode:
+Want to switch it off or on? From a terminal:
+
+```bash
+warpkit off
+warpkit on
+```
+
+Or type inside OpenCode:
 
 ```text
 /warpkit-autoreset off
@@ -145,15 +190,16 @@ Want to switch it off or on? Type inside OpenCode:
 
 ### 🎮 The manual way — when you want control
 
-Just ask OpenCode in plain language:
+Just ask OpenCode in plain language — or run the equivalent `warpkit` command
+from a terminal:
 
-| Say this to OpenCode | What it does | When to use it |
-| --- | --- | --- |
-| `Use warpkit_reset action=status` | Shows WARP status and registration | "Am I connected?" |
-| `Use warpkit_reset action=keys` | Quick reset — rotates tunnel keys (OpenCode stays open) | First thing to try when limited |
-| `Use warpkit_reset action=apply mode=Full` | Full reset — fresh WARP registration | If `keys` didn't help |
-| `Use warpkit_reset action=dry-run` | Shows what a reset would do, changes nothing | "Let me peek first" |
-| `Use warpkit_reset action=restore restoreId=last` | Restores files from the last backup | "Undo that" |
+| Say this to OpenCode | Terminal equivalent | What it does | When to use it |
+| --- | --- | --- | --- |
+| `Use warpkit_reset action=status` | `warpkit status` | Shows WARP status and registration | "Am I connected?" |
+| `Use warpkit_reset action=keys` | `warpkit reset` | Quick reset — rotates tunnel keys (OpenCode stays open) | First thing to try when limited |
+| `Use warpkit_reset action=apply mode=Full` | `warpkit reset --full` | Full reset — fresh WARP registration | If `keys` didn't help |
+| `Use warpkit_reset action=dry-run` | `warpkit dry-run` | Shows what a reset would do, changes nothing | "Let me peek first" |
+| `Use warpkit_reset action=restore restoreId=last` | `warpkit restore last` | Restores files from the last backup | "Undo that" |
 
 ### 🎬 3 everyday situations
 
@@ -172,6 +218,7 @@ Just ask OpenCode in plain language:
 
 | Problem | Friendly fix |
 | --- | --- |
+| `warpkit: command not found` | Open a new terminal so PATH reloads, or run `export PATH="$HOME/.local/bin:$PATH"` (rerun the installer if `~/.local/bin/warpkit` is missing). |
 | `warp-cli: command not found` | Run the installer again — WARP didn't finish installing. |
 | OpenCode doesn't show the `warpkit_reset` tool | Restart OpenCode. Check that `~/.config/opencode/opencode.json` lists `~/.local/share/warp-kit-linux` in `plugins`. |
 | Still limited after `keys` | Try `Use warpkit_reset action=apply mode=Full`. If every route is limited, wait for the daily reset (around 00:00 UTC). |
@@ -199,9 +246,10 @@ curl -fsSL https://raw.githubusercontent.com/redoykumardas/warp-kit-linux/main/s
 
 1. Remove `~/.local/share/warp-kit-linux` from the `plugins` list in `~/.config/opencode/opencode.json`.
 2. Delete the plugin folder: `rm -rf ~/.local/share/warp-kit-linux`
-3. Remove the `# >>> warp-kit proxy >>>` block from `~/.bashrc`, `~/.zshrc`, and `~/.profile`.
-4. Optional — remove WARP too: `sudo apt-get remove cloudflare-mesh`
-5. Restart OpenCode.
+3. Remove the terminal command symlink: `rm -f ~/.local/bin/warpkit`
+4. Remove the `# >>> warp-kit proxy >>>` and `# >>> warp-kit path >>>` blocks from `~/.bashrc`, `~/.zshrc`, and `~/.profile`.
+5. Optional — remove WARP too: `sudo apt-get remove cloudflare-mesh`
+6. Restart OpenCode.
 
 </details>
 
@@ -212,6 +260,7 @@ curl -fsSL https://raw.githubusercontent.com/redoykumardas/warp-kit-linux/main/s
 | What | Path |
 | --- | --- |
 | Plugin files | `~/.local/share/warp-kit-linux` |
+| Terminal command | `~/.local/bin/warpkit` → `~/.local/share/warp-kit-linux/bin/warpkit.mjs` |
 | OpenCode config | `~/.config/opencode/opencode.json` (a backup sits next to it) |
 | WARP backups | `/var/lib/warpkit/backups` |
 | Tool state | `~/.config/opencode/warp-kit/state.json` |
@@ -235,9 +284,14 @@ install. No API keys, no sign-ups, no accounts.
 **Is WARP Kit free?**
 Yes — MIT licensed. Install it, use it, and keep working through the free limit.
 
+**Can I use WARP Kit from the terminal?**
+Yes. After install, run `warpkit status`, `warpkit reset`, `warpkit on` or
+`warpkit off`; run `warpkit help` to see all commands.
+
 **How do I fix OpenCode's "Free usage limit reached" error?**
 Install WARP Kit with the one command above, restart OpenCode, and let
-auto-reset handle it — or ask OpenCode: `Use warpkit_reset action=keys`.
+auto-reset handle it — or run `warpkit reset` in a terminal / ask OpenCode:
+`Use warpkit_reset action=keys`.
 
 ---
 

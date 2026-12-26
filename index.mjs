@@ -18,7 +18,6 @@ import {
   setActive,
   setAutoApply,
   setAutoReset,
-  setAutoResetLast,
   setRestartInitiated,
   clearRestartInitiated,
   restartInitiated,
@@ -75,6 +74,7 @@ const G = (globalThis.__warpkitRescue ||= {
   flight: new SingleFlight(),
   lastRotateOkAt: 0,
   lastRotateAttemptAt: 0,
+  lastRotateFailAt: 0,
   resumedAt: new Map(),
   resumePassStarted: false,
   keysLogged: false,
@@ -254,9 +254,11 @@ function cmdWarpRestore(prompt) {
 }
 
 function cmdWarpRestart(prompt) {
-  // Fire-and-forget: the launcher opens a visible progress window and the
-  // reset closes OpenCode. Blocking here would drop the request mid-flight.
-  spawnAutoReset(warpMode(rawArgs(prompt)));
+  // Fire-and-forget: the launcher rotates WARP in place while OpenCode stays
+  // usable, then closes it once at the end and reopens it in a new terminal.
+  const mode = warpMode(rawArgs(prompt));
+  try { setRestartInitiated(Date.now()); } catch (_) {}
+  spawnAutoReset(mode);
   return 'WARP reset started in a separate window.';
 }
 
@@ -329,14 +331,15 @@ export default {
     };
 
     // --- Subagent rescue -------------------------------------------------
-    // When the free-usage limit hits we prefer in-place WARP rotation
-    // (retry hook flips event.decision) so parent + child subagents stay in
-    // the same process and never die. A full close-reset-reopen is only the
-    // escalation when rotation can't clear the limit. After any plugin-led
-    // restart, a deferred pass re-prompts only the children that OpenCode's
-    // own boot sweep did NOT already resume, carrying their original task
-    // context so they continue the right work instead of re-reporting stale
-    // results from earlier runs.
+    // When the free-usage limit hits we rotate WARP in place (retry hook
+    // flips event.decision) so parent + child subagents stay in the same
+    // process and never die. The plugin never auto-closes OpenCode or
+    // restarts the terminal: if every route is limited the error is left as-is
+    // and `/warpkit-warp-restart` is available as an explicit full restart.
+    // After an explicit plugin-led restart, a deferred pass re-prompts only
+    // the children that OpenCode's own boot sweep did NOT already resume,
+    // carrying their original task context so they continue the right work
+    // instead of re-reporting stale results from earlier runs.
     if (!G.keysLogged) {
       G.keysLogged = true;
       try {
@@ -433,37 +436,32 @@ export default {
       }
     };
 
+    const ROTATE_FAIL_COOLDOWN_MS = 30000;
     const ensureRotated = (source) =>
       G.flight.run('rotate', async () => {
         if (Date.now() - G.lastRotateOkAt < 600000) {
           return { ok: true, text: 'recent in-place rotation already verified free' };
         }
+        if (Date.now() - G.lastRotateFailAt < ROTATE_FAIL_COOLDOWN_MS) {
+          autoLog(`${source}: recent in-place rotation failed; keeping OpenCode open (skip)`);
+          return { ok: false, skipped: true, text: 'recent in-place rotation failed' };
+        }
         G.lastRotateAttemptAt = Date.now();
         autoLog(`${source}: rotating WARP in place (OpenCode stays open, subagents survive)...`);
         const r = await rotateInPlace('KeysOnly');
-        if (r.ok) G.lastRotateOkAt = Date.now();
-        autoLog(`${source}: in-place rotation ${r.ok ? 'verified free' : 'did not clear the limit'}`);
+        if (r.ok) {
+          G.lastRotateOkAt = Date.now();
+          G.lastRotateFailAt = 0;
+          autoLog(`${source}: in-place rotation verified free`);
+        } else if (r.busy) {
+          G.lastRotateFailAt = Date.now();
+          autoLog(`${source}: another WARP reset is running; keeping OpenCode open`);
+        } else {
+          G.lastRotateFailAt = Date.now();
+          autoLog(`${source}: in-place rotation did not clear the limit; keeping OpenCode open`);
+        }
         return r;
       });
-
-    // Full close-reset-reopen, at most once per 180 s (persistent cooldown).
-    // Marks that this plugin initiated the restart so the post-restart pass
-    // knows it is allowed to run.
-    const escalateOnce = (source) => {
-      try {
-        const state = readState();
-        const now = Date.now();
-        const last = Number(state.autoResetLast || 0);
-        if (now - last < 180000) {
-          autoLog(`${source}: escalate cooldown ${Math.round((180000 - (now - last)) / 1000)}s left; skipped`);
-          return;
-        }
-        setAutoResetLast(now);
-        setRestartInitiated(now);
-        autoLog(`${source}: escalating to full close-reset-reopen`);
-        spawnAutoReset('Full');
-      } catch (_) {}
-    };
 
     const resumeRecently = (sessionID) => {
       const at = G.resumedAt.get(sessionID) || 0;
@@ -504,8 +502,9 @@ export default {
       } catch (_) {}
     };
 
-    // Retry hook path: rotate in place, then flip this step to retry. No
-    // restart — subagents survive in-process.
+    // Retry hook path: rotate in place, then flip this step to retry. Never
+    // closes OpenCode or restarts the terminal; if every exit is limited the
+    // session simply stays open so the user can retry later or wait for quota.
     const handleQuotaRetry = async (event) => {
       const source = `retry:${(event && event.error && event.error.type) || ''}`;
       try {
@@ -513,8 +512,7 @@ export default {
         const sessionID = event && event.sessionID;
         await snapshotFor(sessionID);
         if (sessionID && !G.flips.tryFlip(sessionID)) {
-          autoLog(`${source}: flip cap reached for ${sessionID}; escalating`);
-          escalateOnce(source);
+          autoLog(`${source}: retry cap reached for ${sessionID}; keeping session open`);
           return;
         }
         const r = await ensureRotated(source);
@@ -523,7 +521,7 @@ export default {
           autoLog(`${source}: decision flipped to retry for ${sessionID}`);
         } else {
           if (sessionID) G.flips.refund(sessionID);
-          escalateOnce(source);
+          autoLog(`${source}: reset unavailable; leaving session open`);
         }
       } catch (e) {
         autoLog(`${source}: handler failed: ${errMsg(e)}`);
@@ -539,7 +537,7 @@ export default {
         const entries = await snapshotFor(sessionID);
         const r = await ensureRotated(source);
         if (!r.ok) {
-          escalateOnce(source);
+          autoLog(`${source}: reset unavailable; leaving session open`);
           return;
         }
         const targets = new Map();
@@ -765,13 +763,12 @@ export default {
           return { enabled: Boolean(readState().autoReset) };
         },
         runReset: async () => {
-          // Manual button: rotate in place first (subagents survive); only
-          // escalate to the close-reset-reopen launcher if that fails.
+          // Manual button: rotate in place (subagents survive). Never closes
+          // the app or restarts the terminal automatically.
           // Fire-and-forget so the GUI call returns immediately.
           void (async () => {
             await snapshotFor(null);
-            const r = await ensureRotated('rpc-runReset');
-            if (!r.ok) escalateOnce('rpc-runReset');
+            await ensureRotated('rpc-runReset');
           })();
           return { started: true };
         },

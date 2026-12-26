@@ -6,6 +6,7 @@
 set -euo pipefail
 
 INSTALL_DIR="${WARPKIT_INSTALL_DIR:-$HOME/.local/share/warp-kit-linux}"
+BIN_DIR="${WARPKIT_BIN_DIR:-$HOME/.local/bin}"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
 CONFIG_FILE="$CONFIG_DIR/opencode.json"
 REMOVE_WARP=0
@@ -17,7 +18,8 @@ WARP Kit uninstaller (Linux)
 Removes:
   - the plugin entry from OpenCode's opencode.json (with a backup)
   - the installed plugin folder (~/.local/share/warp-kit-linux)
-  - the WARP proxy environment block from shell startup files
+  - the warpkit terminal command symlink (~/.local/bin/warpkit)
+  - the WARP proxy environment and PATH blocks from shell startup files
 
 Usage:
   bash uninstall-linux.sh                 # uninstall WARP Kit, keep Cloudflare WARP
@@ -92,8 +94,24 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 2. Delete the installed plugin folder
+# 2. Remove the warpkit terminal command and the installed plugin folder
 # ---------------------------------------------------------------------------
+COMMAND_LINK="$BIN_DIR/warpkit"
+if [ -L "$COMMAND_LINK" ]; then
+  link_target="$(readlink -f "$COMMAND_LINK" 2>/dev/null || true)"
+  expected_target="$(readlink -f "$INSTALL_DIR/bin/warpkit.mjs" 2>/dev/null || true)"
+  if [ -n "$expected_target" ] && [ "$link_target" = "$expected_target" ]; then
+    rm -f -- "$COMMAND_LINK"
+    log "Removed $COMMAND_LINK"
+  else
+    warn "$COMMAND_LINK points somewhere else; leaving it alone."
+  fi
+elif [ -e "$COMMAND_LINK" ]; then
+  warn "$COMMAND_LINK is not a symlink; leaving it alone."
+else
+  log "No warpkit command at $COMMAND_LINK (skipping)"
+fi
+
 if [ -d "$INSTALL_DIR" ]; then
   if [ -f "$INSTALL_DIR/lib/warp.mjs" ] || [ -f "$INSTALL_DIR/package.json" ]; then
     rm -rf -- "$INSTALL_DIR"
@@ -106,7 +124,7 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 3. Remove the proxy environment block from shell startup files
+# 3. Remove the proxy and PATH blocks from shell startup files
 # ---------------------------------------------------------------------------
 remove_proxy_block() {
   local rc="$1" tmp
@@ -123,8 +141,24 @@ remove_proxy_block() {
   log "Cleaned proxy settings from $rc"
 }
 
+remove_path_block() {
+  local rc="$1" tmp
+  [ -f "$rc" ] || return 0
+  grep -qF '# >>> warp-kit path >>>' "$rc" || return 0
+  tmp="$(mktemp)"
+  awk '
+    /^# >>> warp-kit path >>>$/ { skip = 1; next }
+    /^# <<< warp-kit path <<<$/ { skip = 0; next }
+    !skip { print }
+  ' "$rc" > "$tmp"
+  cat -- "$tmp" > "$rc"
+  rm -f -- "$tmp"
+  log "Cleaned PATH settings from $rc"
+}
+
 for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"; do
   remove_proxy_block "$rc"
+  remove_path_block "$rc"
 done
 
 # ---------------------------------------------------------------------------

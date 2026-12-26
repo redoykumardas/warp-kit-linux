@@ -394,26 +394,28 @@ test('rotateInPlace reports failure, writes the reset marker, and remembers bad 
   assert.ok(bad['203.0.113.4'] > 0)
 })
 
-test('full restart clears auth, rotates, and relaunches (without killing the test process)', () => {
+test('full restart rotates before closing, keeps auth, and relaunches (without killing the test process)', () => {
   process.env.WARPKIT_NO_APP_KILL = '1'
   process.env.WARPKIT_NO_LAUNCH = '1'
   mkdirSync(join(dirs.home, '.local', 'share', 'opencode'), { recursive: true })
-  writeFileSync(join(dirs.home, '.local', 'share', 'opencode', 'auth.json'), '{"token":"old"}')
+  writeFileSync(join(dirs.home, '.local', 'share', 'opencode', 'auth.json'), '{"token":"keep"}')
   mkdirSync(join(dirs.xdgData, 'opencode'), { recursive: true })
-  writeFileSync(join(dirs.xdgData, 'opencode', 'auth.json'), '{"token":"old2"}')
+  writeFileSync(join(dirs.xdgData, 'opencode', 'auth.json'), '{"token":"keep2"}')
   process.env.FAKE_NEW_CONF = '1'
 
   const result = runRestartCommand({ mode: 'Full', env: process.env })
   assert.equal(result.ok, true, result.text)
-  assert.match(result.text, /closing OpenCode/)
-  assert.match(result.text, /clearing the stored auth identity/)
-  assert.match(result.text, /removed /)
-  assert.match(result.text, /queued an auth purge for the next engine start/)
+  assert.match(result.text, /closing OpenCode for the fresh restart/)
+  assert.match(result.text, /reopening OpenCode on the fresh route/)
   assert.match(result.text, /free usage works again\./)
   assert.match(result.text, /OpenCode relaunched \(launch skipped by WARPKIT_NO_LAUNCH\)\./)
-  assert.equal(existsSync(join(dirs.home, '.local', 'share', 'opencode', 'auth.json')), false)
-  assert.equal(existsSync(join(dirs.xdgData, 'opencode', 'auth.json')), false)
-  assert.ok(existsSync(join(dirs.xdgState, 'opencode', 'warpkit-auth-reset')))
+  assert.ok(
+    result.text.indexOf('free usage works again') < result.text.indexOf('closing OpenCode for the fresh restart'),
+    'rotation must finish before OpenCode is closed',
+  )
+  assert.equal(readText(join(dirs.home, '.local', 'share', 'opencode', 'auth.json')), '{"token":"keep"}')
+  assert.equal(readText(join(dirs.xdgData, 'opencode', 'auth.json')), '{"token":"keep2"}')
+  assert.equal(existsSync(join(dirs.xdgState, 'opencode', 'warpkit-auth-reset')), false)
   assert.equal(existsSync(join(dirs.xdgState, 'opencode', 'warpkit-usage-reset')), false)
   assert.equal(existsSync(join(dirs.xdgState, 'opencode', 'warpkit-reset.lock')), false)
   const calls = readText(process.env.FAKE_CALLS)
@@ -471,7 +473,7 @@ test('non-root warpApply uses pkexec when a display is available', () => {
   assert.equal(existsSync(process.env.FAKE_CALLS), false)
 })
 
-test('in-place rotation refuses to start when another live reset holds the lock', () => {
+test('in-place rotation refuses to start when another live reset holds the lock', async () => {
   const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
   try {
     const dir = join(dirs.xdgState, 'opencode')
@@ -480,9 +482,15 @@ test('in-place rotation refuses to start when another live reset holds the lock'
     const result = runRotateCommand({ mode: 'KeysOnly', env: process.env })
     assert.equal(result.ok, false)
     assert.equal(result.code, 3)
+    assert.equal(result.busy, true)
     assert.match(result.text, /A WARP reset is already running; ignoring this request\./)
     assert.equal(existsSync(process.env.FAKE_CALLS), false)
     assert.ok(existsSync(join(dir, 'warpkit-reset.lock')), 'foreign lock must be left intact')
+
+    const asyncResult = await warp.rotateInPlace('KeysOnly', { timeoutMs: 30000 })
+    assert.equal(asyncResult.ok, false)
+    assert.equal(asyncResult.busy, true)
+    assert.match(asyncResult.text, /A WARP reset is already running; ignoring this request\./)
   } finally {
     try { holder.kill('SIGKILL'); } catch (_) {}
   }
