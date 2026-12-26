@@ -1,7 +1,8 @@
 # ⚡ WARP Kit for OpenCode (Linux)
 
 [![Release](https://img.shields.io/github/v/release/redoykumardas/warp-kit-linux?label=release&color=blueviolet)](https://github.com/redoykumardas/warp-kit-linux/releases)
-[![Tests](https://img.shields.io/github/actions/workflow/status/redoykumardas/warp-kit-linux/test.yml?branch=main&label=tests)](https://github.com/redoykumardas/warp-kit-linux/actions/workflows/test.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/redoykumardas/warp-kit-linux/test.yml?branch=main&label=CI)](https://github.com/redoykumardas/warp-kit-linux/actions/workflows/test.yml)
+[![Release workflow](https://img.shields.io/github/actions/workflow/status/redoykumardas/warp-kit-linux/release.yml?label=release%20workflow)](https://github.com/redoykumardas/warp-kit-linux/actions/workflows/release.yml)
 [![License](https://img.shields.io/github/license/redoykumardas/warp-kit-linux?color=green)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Linux%20(Kali%20%7C%20Debian%20%7C%20Ubuntu)-blue)
 
@@ -308,6 +309,46 @@ Yes. After install, run `warpkit status`, `warpkit reset`, `warpkit on` or
 Install WARP Kit with the one command above, restart OpenCode, and let
 auto-reset handle it — or run `warpkit reset` in a terminal / ask OpenCode:
 `Use warpkit_reset action=keys`.
+
+---
+
+## 🧪 Testing & CI/CD
+
+Every feature is covered by automated tests, and every push / pull request runs
+the same suite on **Node 18, 20, and 22**. See [docs/TESTING.md](docs/TESTING.md)
+for the full feature-to-test matrix.
+
+```bash
+npm test              # complete feature suite (mocked WARP/OpenCode, no root needed)
+npm run check         # syntax, package metadata, Bash syntax, ShellCheck (if installed)
+npm run test:coverage # Node 22 built-in coverage report
+```
+
+CI runs these jobs in `.github/workflows/test.yml`:
+
+| Job | What it proves |
+| --- | --- |
+| **Tests (Node 18 / 20 / 22)** | All plugin, guardian, rescue, CLI, installer, uninstaller, and packaging tests pass |
+| **Static checks & package validation** | JS/CJS syntax, Bash syntax, ShellCheck, and package metadata are valid |
+| **Coverage (Node 22)** | Full suite passes with a published coverage report artifact |
+| **Package tarball** | `npm pack` contains runtime files only, the CLI is executable, and `warpkit version/help` work from the extracted tarball |
+| **CI status** | Writes a pass/fail summary table and fails if any job did not succeed |
+
+### Releasing
+
+Releases use unprefixed semver tags such as `1.4.0` that match `package.json`:
+
+```bash
+# bump "version" in package.json, commit, then:
+git tag -a 1.4.0 -m "v1.4.0"
+git push origin main 1.4.0
+```
+
+Pushing the tag triggers `.github/workflows/release.yml`, which re-runs the full
+test suite, verifies the tag matches `package.json`, builds the npm tarball plus
+`SHA256SUMS.txt`, and creates (or updates) the GitHub Release with those assets.
+npm registry publishing is not configured; the release tarball is the
+downloadable package artifact.
 
 ---
 

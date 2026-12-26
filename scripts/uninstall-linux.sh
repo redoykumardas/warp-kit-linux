@@ -64,26 +64,35 @@ try {
   console.error('warp-kit: cannot parse ' + file + ': ' + e.message);
   process.exit(1);
 }
-if (!Array.isArray(config.plugins)) {
-  console.log('No plugins list in ' + file + ' (nothing to change)');
-  process.exit(0);
-}
 const isOurs = (p) => {
   if (typeof p !== 'string') return false;
-  const normalized = path.resolve(p.replace(/^~(?=$|\/)/, os.homedir())).replace(/\/+$/, '');
-  return normalized === installDir || /(^|[\\/])warp-kit-linux([\\/]|$)/i.test(p);
+  const expanded = p.replace(/^~(?=$|\/)/, os.homedir());
+  const normalized = path.resolve(expanded).replace(/\/+$/, '');
+  return normalized === installDir ||
+    /(^|[\\/@])warp-kit-linux([\\/@]|$)|(^|[\\/@])opencode-warp-kit([\\/@]|$)/i.test(p);
 };
-const next = config.plugins.filter((p) => !isOurs(p));
-if (next.length === config.plugins.length) {
+let changed = false;
+const removedFrom = [];
+// Stable OpenCode reads the top-level `plugin` key; newer builds also use
+// `plugins`. Clean both so installs written by any version are uninstalled.
+for (const key of ['plugin', 'plugins']) {
+  if (!Array.isArray(config[key])) continue;
+  const next = config[key].filter((p) => !isOurs(p));
+  if (next.length === config[key].length) continue;
+  changed = true;
+  removedFrom.push(key);
+  if (next.length) config[key] = next;
+  else delete config[key];
+}
+if (!changed) {
   console.log('WARP Kit was not listed in ' + file + ' (nothing to change)');
   process.exit(0);
 }
 const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
 const backup = file + '.bak.' + stamp;
 if (!fs.existsSync(backup)) fs.copyFileSync(file, backup);
-config.plugins = next;
 fs.writeFileSync(file, JSON.stringify(config, null, 2) + '\n');
-console.log('Removed WARP Kit from ' + file);
+console.log('Removed WARP Kit from ' + file + ' (' + removedFrom.join(', ') + ')');
 console.log('Backup saved at ' + backup);
 NODE
   else

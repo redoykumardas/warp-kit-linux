@@ -176,8 +176,10 @@ if (fs.existsSync(file)) {
 const oldList = Array.isArray(config.plugin) ? config.plugin : [];
 const newList = Array.isArray(config.plugins) ? config.plugins : [];
 const oldWarpKit = (p) =>
-  typeof p === 'string' && (/(^|[\\/])warp-kit-linux([\\/]|$)/i.test(p) ||
-  /opencode-warp-kit|warp-kit-linux/i.test(p));
+  typeof p === 'string' && (
+    /(^|[\\/@])warp-kit-linux([\\/@]|$)/i.test(p) ||
+    /(^|[\\/@])opencode-warp-kit([\\/@]|$)/i.test(p)
+  );
 // Stable OpenCode reads the top-level `plugin` key; keep any other entries
 // in the newer `plugins` array untouched while moving Warp Kit to `plugin`.
 const pluginList = oldList.filter((entry) => !oldWarpKit(entry));
@@ -259,12 +261,23 @@ case \":\$PATH:\" in
   *) export PATH=\"$BIN_DIR:\$PATH\" ;;
 esac
 $PATH_BLOCK_END"
+remove_path_block() {
+  local rc="$1" tmp
+  grep -qF "$PATH_BLOCK_START" "$rc" || return 0
+  tmp="$(mktemp)"
+  awk '
+    /^# >>> warp-kit path >>>$/ { skip = 1; next }
+    /^# <<< warp-kit path <<<$/ { skip = 0; next }
+    !skip { print }
+  ' "$rc" > "$tmp"
+  cat -- "$tmp" > "$rc"
+  rm -f -- "$tmp"
+}
 for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"; do
   [ -f "$rc" ] || continue
-  if ! grep -qF "$PATH_BLOCK_START" "$rc"; then
-    printf '\n%s\n' "$PATH_BLOCK" >> "$rc"
-    log "Added $BIN_DIR to PATH in $rc"
-  fi
+  remove_path_block "$rc"
+  printf '\n%s\n' "$PATH_BLOCK" >> "$rc"
+  log "Added $BIN_DIR to PATH in $rc"
 done
 
 # ---------------------------------------------------------------------------

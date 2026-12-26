@@ -1,7 +1,7 @@
 {
     "name": "warp-kit-linux",
-    "version": "1.3.0",
-    "description": "WARP Kit for OpenCode on Linux \u2014 reset free AI model usage limits with Cloudflare WARP from OpenCode or the terminal (warpkit status/reset/on/off). One-command installer, automatic route rotation on \"Free usage limit reached\", no API keys. Kali, Debian, Ubuntu.",
+    "version": "1.3.1",
+    "description": "WARP Kit for OpenCode on Linux — reset free AI model usage limits with Cloudflare WARP from OpenCode or the terminal (warpkit status/reset/on/off). One-command installer, automatic route rotation on \"Free usage limit reached\", no API keys. Kali, Debian, Ubuntu.",
     "license": "MIT",
     "author": "Redoy Kumar Das <redoykumar0@gmail.com>",
     "homepage": "https://github.com/redoykumardas/warp-kit-linux",
@@ -57,10 +57,13 @@
         "lib",
         "scripts",
         "README.md",
-        "LICENSE"
+        "LICENSE",
+        "docs"
     ],
     "scripts": {
-        "test": "node --test test/store.test.mjs test/warp.test.mjs test/warp-linux.test.mjs test/guardian.test.mjs test/rescue.test.mjs test/warpkit-cli.test.mjs"
+        "test": "node --test test/guardian.test.mjs test/gui.test.mjs test/installer.test.mjs test/package.test.mjs test/plugin.test.mjs test/rescue.test.mjs test/store.test.mjs test/warp-linux.test.mjs test/warp.test.mjs test/warpkit-cli.test.mjs",
+        "test:coverage": "node --test --experimental-test-coverage --test-coverage-include=index.mjs --test-coverage-include=rpc.cjs --test-coverage-include='bin/*.mjs' --test-coverage-include='lib/*.mjs' test/*.test.mjs",
+        "check": "bash scripts/validate-repo.sh"
     },
     "dependencies": {
         "@opencode/plugin": "latest"
