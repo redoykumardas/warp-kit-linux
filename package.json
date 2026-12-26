@@ -1,0 +1,74 @@
+{
+    "name": "warp-kit-linux",
+    "version": "1.0.0",
+    "description": "WARP Kit for OpenCode on Linux \u2014 resets free-model usage limits via Cloudflare WARP with a simple plug-and-play installer.",
+    "license": "MIT",
+    "author": "Redoy Kumar Das <redoykumar0@gmail.com>",
+    "homepage": "https://github.com/redoykumardas/warp-kit-linux",
+    "repository": {
+        "type": "git",
+        "url": "git+https://github.com/redoykumardas/warp-kit-linux.git"
+    },
+    "bugs": {
+        "url": "https://github.com/redoykumardas/warp-kit-linux/issues"
+    },
+    "keywords": [
+        "opencode",
+        "opencode-plugin",
+        "warp",
+        "cloudflare",
+        "cloudflare-warp",
+        "usage-reset",
+        "rate-limit",
+        "free-models",
+        "subagents",
+        "prompt-packs",
+        "ai",
+        "linux",
+        "quick-install"
+    ],
+    "type": "module",
+    "main": "./index.mjs",
+    "exports": {
+        ".": "./index.mjs",
+        "./tui": "./tui.tsx",
+        "./gui-experimental": "./gui/plugin.toml",
+        "./rpc": "./rpc.cjs"
+    },
+    "files": [
+        "index.mjs",
+        "rpc.cjs",
+        "gui/plugin.toml",
+        "gui/init.js",
+        "gui/locales/en.json",
+        "gui/icons/*.svg",
+        "tui.tsx",
+        "lib",
+        "warp-reset",
+        "scripts",
+        "README.md",
+        "LICENSE"
+    ],
+    "scripts": {
+        "test": "node --test test/store.test.mjs test/warp.test.mjs test/warp-linux.test.mjs test/rescue.test.mjs"
+    },
+    "dependencies": {
+        "@opencode/plugin": "latest"
+    },
+    "peerDependencies": {
+        "@opentui/core": ">=0.8.0",
+        "@opentui/solid": ">=0.8.0",
+        "solid-js": ">=1.9.0"
+    },
+    "peerDependenciesMeta": {
+        "@opentui/core": {
+            "optional": true
+        },
+        "@opentui/solid": {
+            "optional": true
+        },
+        "solid-js": {
+            "optional": true
+        }
+    }
+}

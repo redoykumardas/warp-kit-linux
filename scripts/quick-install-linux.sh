@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# WARP Kit quick installer for Linux (Kali / Debian / Ubuntu).
+# Usage:
+#   curl -fsSL https://raw.githubusercontent.com/redoykumardas/warp-kit-linux/main/scripts/quick-install-linux.sh | bash
+set -euo pipefail
+
+REPO_URL="${WARPKIT_REPO_URL:-https://github.com/redoykumardas/warp-kit-linux.git}"
+INSTALL_DIR="${WARPKIT_INSTALL_DIR:-$HOME/.local/share/warp-kit-linux}"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
+CONFIG_FILE="$CONFIG_DIR/opencode.json"
+PROXY_URL="http://127.0.0.1:40000"
+PROXY_PORT="40000"
+
+log() { printf '\033[1;36m[warp-kit]\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m[warp-kit]\033[0m %s\n' "$*" >&2; }
+die() { printf '\033[1;31m[warp-kit] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
+
+[ "$(uname -s)" = "Linux" ] || die "This installer is for Linux only."
+command -v node >/dev/null 2>&1 || die "Node.js is required. Install Node.js 18+ first."
+command -v git >/dev/null 2>&1 || die "git is required. Install git first (e.g. sudo apt-get install -y git)."
+
+if ! command -v apt-get >/dev/null 2>&1 && ! command -v warp-cli >/dev/null 2>&1; then
+  die "Automatic WARP install supports Debian/Kali/Ubuntu (apt). Install Cloudflare WARP first, then rerun."
+fi
+
+run_root() {
+  if [ "$(id -u)" -eq 0 ]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo "$@"
+  elif command -v pkexec >/dev/null 2>&1 && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then
+    pkexec "$@"
+  else
+    die "Root privileges are needed. Install sudo or run this as root."
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# 1. Install the plugin files
+# ---------------------------------------------------------------------------
+log "Installing plugin files to $INSTALL_DIR"
+mkdir -p "$(dirname "$INSTALL_DIR")"
+if [ -d "$INSTALL_DIR/.git" ]; then
+  git -C "$INSTALL_DIR" remote set-url origin "$REPO_URL" 2>/dev/null || true
+  git -C "$INSTALL_DIR" fetch --quiet origin main || true
+  git -C "$INSTALL_DIR" checkout --quiet main || true
+  if ! git -C "$INSTALL_DIR" merge --ff-only --quiet origin/main 2>/dev/null; then
+    if [ -z "$(git -C "$INSTALL_DIR" status --porcelain)" ]; then
+      git -C "$INSTALL_DIR" reset --hard --quiet origin/main || true
+    else
+      warn "Installed copy has local changes; keeping it. Remove $INSTALL_DIR to refresh."
+    fi
+  fi
+elif [ -f "$INSTALL_DIR/package.json" ] && [ -f "$INSTALL_DIR/lib/warp.mjs" ]; then
+  log "Using existing plugin directory"
+else
+  if [ -e "$INSTALL_DIR" ] && [ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null || true)" ]; then
+    die "$INSTALL_DIR exists and is not a warp-kit checkout. Set WARPKIT_INSTALL_DIR or remove it."
+  fi
+  git clone --quiet "$REPO_URL" "$INSTALL_DIR"
+fi
+[ -f "$INSTALL_DIR/lib/warp.mjs" ] || die "Plugin files are incomplete in $INSTALL_DIR"
+
+# ---------------------------------------------------------------------------
+# 2. Install / start Cloudflare WARP
+# ---------------------------------------------------------------------------
+if ! command -v warp-cli >/dev/null 2>&1 || ! command -v warp-svc >/dev/null 2>&1; then
+  log "Installing Cloudflare WARP (you may be asked for your sudo password)..."
+  run_root bash "$INSTALL_DIR/scripts/install-cloudflare-warp-linux.sh"
+else
+  log "Cloudflare WARP is already installed"
+fi
+
+command -v systemctl >/dev/null 2>&1 || die "systemd/systemctl is required."
+if ! systemctl is-active --quiet warp-svc; then
+  log "Starting warp-svc..."
+  run_root systemctl enable --now warp-svc
+  sleep 1
+fi
+systemctl is-active --quiet warp-svc || die "warp-svc did not start. Check: systemctl status warp-svc"
+
+# ---------------------------------------------------------------------------
+# 3. Register and connect WARP in local proxy mode
+# ---------------------------------------------------------------------------
+if ! warp-cli --accept-tos --no-ansi registration show >/dev/null 2>&1; then
+  log "Creating a WARP registration..."
+  warp-cli --accept-tos --no-ansi registration new
+fi
+
+log "Configuring WARP local proxy on port $PROXY_PORT..."
+warp-cli --accept-tos --no-ansi proxy port "$PROXY_PORT" >/dev/null 2>&1 || warn "warp-cli proxy port failed (continuing)"
+warp-cli --accept-tos --no-ansi mode proxy >/dev/null 2>&1 || warn "warp-cli mode proxy failed (continuing)"
+warp-cli --accept-tos --no-ansi connect >/dev/null 2>&1 || warn "warp-cli connect failed (continuing)"
+
+connected=0
+for _ in $(seq 1 30); do
+  if warp-cli --accept-tos --no-ansi status 2>/dev/null | grep -qi 'Connected'; then
+    connected=1
+    break
+  fi
+  sleep 1
+done
+[ "$connected" -eq 1 ] || die "WARP did not connect. Check: warp-cli --accept-tos status"
+log "WARP is connected"
+
+# ---------------------------------------------------------------------------
+# 4. Add the plugin to OpenCode config (with backup)
+# ---------------------------------------------------------------------------
+log "Updating OpenCode config..."
+mkdir -p "$CONFIG_DIR"
+WARPKIT_CONFIG_FILE="$CONFIG_FILE" WARPKIT_PLUGIN_PATH="$INSTALL_DIR" node <<'NODE'
+const fs = require('fs');
+const file = process.env.WARPKIT_CONFIG_FILE;
+const pluginPath = process.env.WARPKIT_PLUGIN_PATH;
+let config = {};
+if (fs.existsSync(file)) {
+  const raw = fs.readFileSync(file, 'utf8');
+  try {
+    config = JSON.parse(raw);
+  } catch (e) {
+    console.error('warp-kit: cannot parse ' + file + ': ' + e.message);
+    process.exit(1);
+  }
+  const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+  const backup = file + '.bak.' + stamp;
+  if (!fs.existsSync(backup)) fs.copyFileSync(file, backup);
+  console.log('Backed up config to ' + backup);
+}
+const current = Array.isArray(config.plugins) ? config.plugins.filter((p) => typeof p === 'string') : [];
+const oldWarpKit = (p) =>
+  /(^|[\\/])warp-kit-linux([\\/]|$)/i.test(p) ||
+  /opencode-warp-kit|warp-kit-linux/i.test(p);
+const plugins = current.filter((p) => !oldWarpKit(p));
+plugins.push(pluginPath);
+config.plugins = plugins;
+fs.writeFileSync(file, JSON.stringify(config, null, 2) + '\n');
+console.log('Added plugin: ' + pluginPath);
+NODE
+
+# ---------------------------------------------------------------------------
+# 5. Enable auto-reset
+# ---------------------------------------------------------------------------
+log "Enabling auto-reset (turn off later with /warpkit-autoreset off)"
+WARPKIT_INSTALL_DIR="$INSTALL_DIR" node --input-type=module <<'NODE'
+import { pathToFileURL } from 'node:url';
+import path from 'node:path';
+const dir = process.env.WARPKIT_INSTALL_DIR;
+const store = await import(pathToFileURL(path.join(dir, 'lib', 'store.mjs')).href);
+store.setAutoReset(true);
+console.log('Auto-reset: ON');
+NODE
+
+# ---------------------------------------------------------------------------
+# 6. Add proxy environment for new terminals
+# ---------------------------------------------------------------------------
+log "Adding WARP proxy environment to shell startup files..."
+BLOCK_START='# >>> warp-kit proxy >>>'
+BLOCK_END='# <<< warp-kit proxy <<<'
+BLOCK="$BLOCK_START
+export HTTP_PROXY=\"\${HTTP_PROXY:-$PROXY_URL}\"
+export HTTPS_PROXY=\"\${HTTPS_PROXY:-$PROXY_URL}\"
+export WARP_KIT_PROXY=\"\${WARP_KIT_PROXY:-$PROXY_URL}\"
+export NO_PROXY=\"127.0.0.1,localhost,::1\"
+export no_proxy=\"\$NO_PROXY\"
+$BLOCK_END"
+touched=0
+for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"; do
+  [ -f "$rc" ] || continue
+  touched=1
+  if ! grep -qF "$BLOCK_START" "$rc"; then
+    printf '\n%s\n' "$BLOCK" >> "$rc"
+    log "Updated $rc"
+  fi
+done
+if [ "$touched" -eq 0 ]; then
+  printf '%s\n' "$BLOCK" > "$HOME/.profile"
+  log "Created $HOME/.profile"
+fi
+
+# ---------------------------------------------------------------------------
+# 7. Verify
+# ---------------------------------------------------------------------------
+log "Verifying install..."
+WARPKIT_INSTALL_DIR="$INSTALL_DIR" node --input-type=module <<'NODE'
+import { pathToFileURL } from 'node:url';
+import path from 'node:path';
+const dir = process.env.WARPKIT_INSTALL_DIR;
+const warp = await import(pathToFileURL(path.join(dir, 'lib', 'warp.mjs')).href);
+const result = warp.warpStatus();
+console.log(result.text);
+if (!/Connected/i.test(result.text)) process.exit(1);
+NODE
+
+cat <<EOF
+
+Done! WARP Kit is installed and connected.
+
+Next steps:
+  1. Close and reopen OpenCode (or run /reload).
+  2. Open a new terminal so the WARP proxy environment is loaded.
+  3. Ask OpenCode: "Use warpkit_reset action=status"
+  4. When the free limit hits, ask: "Use warpkit_reset action=keys"
+     or let automatic reset handle it.
+
+Project: https://github.com/redoykumardas/warp-kit-linux
+EOF
