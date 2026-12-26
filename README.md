@@ -1,5 +1,10 @@
 # ⚡ WARP Kit for OpenCode (Linux)
 
+[![Release](https://img.shields.io/github/v/release/redoykumardas/warp-kit-linux?label=release&color=blueviolet)](https://github.com/redoykumardas/warp-kit-linux/releases)
+[![Tests](https://img.shields.io/github/actions/workflow/status/redoykumardas/warp-kit-linux/test.yml?branch=main&label=tests)](https://github.com/redoykumardas/warp-kit-linux/actions/workflows/test.yml)
+[![License](https://img.shields.io/github/license/redoykumardas/warp-kit-linux?color=green)](LICENSE)
+![Platform](https://img.shields.io/badge/platform-Linux%20(Kali%20%7C%20Debian%20%7C%20Ubuntu)-blue)
+
 **Stop waiting for the free limit. Take a fresh route instead.**
 
 WARP Kit is a plug-and-play OpenCode plugin for Linux that resets free AI model
@@ -7,6 +12,10 @@ usage limits. When OpenCode says `Free usage limit reached`
 (`FreeUsageLimitError`), WARP Kit resets your Cloudflare WARP connection and
 gets you a fresh route — without closing OpenCode and without waiting for the
 daily reset. Works on Kali, Debian, and Ubuntu.
+
+| 😩 Before | ⚡ After |
+| --- | --- |
+| `Free usage limit reached` → stop and wait | Fresh WARP route → keep working |
 
 No PowerShell. No API keys. No accounts. One install.
 
@@ -64,6 +73,16 @@ Then tell me to restart OpenCode. If anything fails, diagnose it and fix it.
 > ```bash
 > curl -fsSL https://raw.githubusercontent.com/redoykumardas/warp-kit-linux/main/scripts/quick-install-linux.sh | bash
 > ```
+>
+> **Safety first?** Read the script before running it:
+>
+> ```bash
+> curl -fsSL -o /tmp/quick-install-linux.sh https://raw.githubusercontent.com/redoykumardas/warp-kit-linux/main/scripts/quick-install-linux.sh
+> less /tmp/quick-install-linux.sh   # read it, press q to quit
+> bash /tmp/quick-install-linux.sh
+> ```
+>
+> Run `bash /tmp/quick-install-linux.sh --help` to see all options.
 
 ### Step 2 — Type your sudo password if asked 🔑
 
@@ -163,11 +182,28 @@ Just ask OpenCode in plain language:
 
 ## 🧹 Uninstall (if you ever want to)
 
+**One command — removes the plugin, its OpenCode config entry (with a backup), and shell proxy settings:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/redoykumardas/warp-kit-linux/main/scripts/uninstall-linux.sh | bash
+```
+
+Want to remove **Cloudflare WARP too**?
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/redoykumardas/warp-kit-linux/main/scripts/uninstall-linux.sh | bash -s -- --remove-warp
+```
+
+<details>
+<summary>Or do it manually</summary>
+
 1. Remove `~/.local/share/warp-kit-linux` from the `plugins` list in `~/.config/opencode/opencode.json`.
 2. Delete the plugin folder: `rm -rf ~/.local/share/warp-kit-linux`
 3. Remove the `# >>> warp-kit proxy >>>` block from `~/.bashrc`, `~/.zshrc`, and `~/.profile`.
 4. Optional — remove WARP too: `sudo apt-get remove cloudflare-mesh`
 5. Restart OpenCode.
+
+</details>
 
 ---
 

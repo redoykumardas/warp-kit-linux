@@ -11,6 +11,35 @@ CONFIG_FILE="$CONFIG_DIR/opencode.json"
 PROXY_URL="http://127.0.0.1:40000"
 PROXY_PORT="40000"
 
+usage() {
+  cat <<'EOF'
+WARP Kit quick installer (Linux: Kali / Debian / Ubuntu)
+
+Installs Cloudflare WARP, connects it in local proxy mode, installs the OpenCode
+plugin, adds it to opencode.json (with a backup), turns auto-reset on, adds the
+WARP proxy to shell startup files, and verifies the connection.
+
+Usage:
+  curl -fsSL https://raw.githubusercontent.com/redoykumardas/warp-kit-linux/main/scripts/quick-install-linux.sh | bash
+  bash quick-install-linux.sh [--help]
+
+Environment overrides:
+  WARPKIT_INSTALL_DIR   plugin folder (default: ~/.local/share/warp-kit-linux)
+  WARPKIT_REPO_URL      git repo to clone (default: GitHub main)
+EOF
+}
+
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help) usage; exit 0 ;;
+    *)
+      printf 'warp-kit: unknown option: %s\n\n' "$arg" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
 log() { printf '\033[1;36m[warp-kit]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[warp-kit]\033[0m %s\n' "$*" >&2; }
 die() { printf '\033[1;31m[warp-kit] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }

@@ -1,7 +1,7 @@
 #:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
 id = "warp-kit"
 name = "WARP Kit"
-version = "1.0.0"
+version = "1.1.0"
 contract = "1.21"
 description = "WARP usage reset plugin for OpenCode"
 capabilities = ["server-write"]
