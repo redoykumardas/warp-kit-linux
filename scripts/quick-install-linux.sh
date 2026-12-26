@@ -173,13 +173,23 @@ if (fs.existsSync(file)) {
   if (!fs.existsSync(backup)) fs.copyFileSync(file, backup);
   console.log('Backed up config to ' + backup);
 }
-const current = Array.isArray(config.plugins) ? config.plugins.filter((p) => typeof p === 'string') : [];
+const current = Array.isArray(config.plugins) ? config.plugins : [];
+const legacy = Array.isArray(config.plugin) ? config.plugin : [];
 const oldWarpKit = (p) =>
-  /(^|[\\/])warp-kit-linux([\\/]|$)/i.test(p) ||
-  /opencode-warp-kit|warp-kit-linux/i.test(p);
-const plugins = current.filter((p) => !oldWarpKit(p));
+  typeof p === 'string' && (/(^|[\\/])warp-kit-linux([\\/]|$)/i.test(p) ||
+  /opencode-warp-kit|warp-kit-linux/i.test(p));
+const seen = new Set();
+const plugins = [];
+for (const entry of [...legacy, ...current]) {
+  if (typeof entry === 'string') {
+    if (oldWarpKit(entry) || seen.has(entry)) continue;
+    seen.add(entry);
+  }
+  plugins.push(entry);
+}
 plugins.push(pluginPath);
 config.plugins = plugins;
+if ('plugin' in config) delete config.plugin;
 fs.writeFileSync(file, JSON.stringify(config, null, 2) + '\n');
 console.log('Added plugin: ' + pluginPath);
 NODE
