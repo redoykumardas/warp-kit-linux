@@ -2,10 +2,11 @@
 
 **Stop waiting for the free limit. Take a fresh route instead.**
 
-WARP Kit is a plug-and-play plugin for OpenCode on Linux. When OpenCode says
-`Free usage limit reached`, WARP Kit resets your Cloudflare WARP connection and
+WARP Kit is a plug-and-play OpenCode plugin for Linux that resets free AI model
+usage limits. When OpenCode says `Free usage limit reached`
+(`FreeUsageLimitError`), WARP Kit resets your Cloudflare WARP connection and
 gets you a fresh route — without closing OpenCode and without waiting for the
-daily reset.
+daily reset. Works on Kali, Debian, and Ubuntu.
 
 No PowerShell. No API keys. No accounts. One install.
 
@@ -178,6 +179,29 @@ Just ask OpenCode in plain language:
 | OpenCode config | `~/.config/opencode/opencode.json` (a backup sits next to it) |
 | WARP backups | `/var/lib/warpkit/backups` |
 | Tool state | `~/.config/opencode/warp-kit/state.json` |
+
+---
+
+## ❓ Quick FAQ
+
+**What is WARP Kit for OpenCode?**
+A free, open-source OpenCode plugin for Linux that fixes the "Free usage limit
+reached" error by rotating your Cloudflare WARP route.
+
+**Does WARP Kit work on Windows or macOS?**
+This project is built and tested for **Linux** — Kali, Debian, and Ubuntu. It
+uses `warp-cli`, `systemctl`, and `apt` directly (no PowerShell).
+
+**Do I need an API key or a paid account?**
+No. WARP Kit uses the free Cloudflare WARP client and your existing OpenCode
+install. No API keys, no sign-ups, no accounts.
+
+**Is WARP Kit free?**
+Yes — MIT licensed. Install it, use it, and keep working through the free limit.
+
+**How do I fix OpenCode's "Free usage limit reached" error?**
+Install WARP Kit with the one command above, restart OpenCode, and let
+auto-reset handle it — or ask OpenCode: `Use warpkit_reset action=keys`.
 
 ---
 
