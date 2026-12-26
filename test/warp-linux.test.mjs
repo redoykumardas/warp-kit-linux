@@ -16,6 +16,7 @@ const BASE_PATH = process.env.PATH || ''
 
 const ENV_KEYS = [
   'PATH', 'HOME', 'XDG_STATE_HOME', 'XDG_DATA_HOME', 'DISPLAY', 'WAYLAND_DISPLAY',
+  'TMPDIR', 'TMP', 'TEMP',
   'WARPKIT_WARP_STATE_DIR', 'WARPKIT_SYSTEM_ROOT', 'WARPKIT_FAST_TIMING',
   'WARPKIT_WARP_CLI', 'WARPKIT_SYSTEMCTL', 'WARPKIT_CURL', 'WARPKIT_OPENCODE',
   'WARPKIT_NODE', 'WARPKIT_NO_APP_KILL', 'WARPKIT_NO_LAUNCH', 'WARPKIT_LAUNCH_CWD',
@@ -57,8 +58,9 @@ beforeEach(() => {
   const xdgData = join(root, 'xdg-data')
   const warpState = join(root, 'warp-state')
   const warpRoot = join(root, 'warpkit-root')
-  for (const d of [bin, fakeState, home, xdgState, xdgData, warpState]) mkdirSync(d, { recursive: true })
-  dirs = { bin, fakeState, home, xdgState, xdgData, warpState, warpRoot }
+  const tmpLogs = join(root, 'tmp-logs')
+  for (const d of [bin, fakeState, home, xdgState, xdgData, warpState, tmpLogs]) mkdirSync(d, { recursive: true })
+  dirs = { bin, fakeState, home, xdgState, xdgData, warpState, warpRoot, tmpLogs }
 
   writeExec(join(bin, 'warp-cli'), [
     "const fs = require('fs');",
@@ -143,6 +145,9 @@ beforeEach(() => {
   process.env.HOME = home
   process.env.XDG_STATE_HOME = xdgState
   process.env.XDG_DATA_HOME = xdgData
+  process.env.TMPDIR = tmpLogs
+  process.env.TMP = tmpLogs
+  process.env.TEMP = tmpLogs
   process.env.WARPKIT_WARP_STATE_DIR = warpState
   process.env.WARPKIT_SYSTEM_ROOT = warpRoot
   process.env.WARPKIT_FAST_TIMING = '1'

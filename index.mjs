@@ -35,6 +35,7 @@ import {
 import {
   FlipTracker,
   SingleFlight,
+  MAX_FLIPS,
   MAX_RESUME_ATTEMPTS,
   RESUME_TEXT,
   classifyForResume,
@@ -47,6 +48,7 @@ import {
   nativeResumeReason,
   resumeTextWithContext,
 } from './lib/rescue.mjs';
+import { createGuardian } from './lib/warp-linux-guardian.mjs';
 import rpcContract from './rpc.cjs';
 import { appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -78,6 +80,8 @@ const G = (globalThis.__warpkitRescue ||= {
   resumedAt: new Map(),
   resumePassStarted: false,
   keysLogged: false,
+  guardian: null,
+  guardianRefs: 0,
 });
 
 // `prompt.text` is the raw text after the slash command. Some clients echo the
@@ -185,9 +189,16 @@ function cmdAutoReset(prompt) {
   else if (arg === '' || arg === 'toggle') value = !value;
   else return 'Usage: warpkit-autoreset <on|off>';
   setAutoReset(value);
+  if (!value) cancelGuardian('auto-reset turned off');
   return value
     ? 'Auto-reset on limit is now on: when the free-usage limit hits, WARP reset runs automatically.'
     : 'Auto-reset on limit is now off.';
+}
+
+function cancelGuardian(reason) {
+  try {
+    if (G.guardian && typeof G.guardian.cancelAll === 'function') G.guardian.cancelAll(reason);
+  } catch (_) {}
 }
 
 function cmdStatus() {
@@ -257,6 +268,7 @@ function cmdWarpRestart(prompt) {
   // Fire-and-forget: the launcher rotates WARP in place while OpenCode stays
   // usable, then closes it once at the end and reopens it in a new terminal.
   const mode = warpMode(rawArgs(prompt));
+  cancelGuardian('explicit restart requested');
   try { setRestartInitiated(Date.now()); } catch (_) {}
   spawnAutoReset(mode);
   return 'WARP reset started in a separate window.';
@@ -330,12 +342,18 @@ export default {
       }
     };
 
+    // Process-wide guardian (reused if setup runs for more than one location).
+    let guardian = G.guardian || null;
+
     // --- Subagent rescue -------------------------------------------------
     // When the free-usage limit hits we rotate WARP in place (retry hook
     // flips event.decision) so parent + child subagents stay in the same
     // process and never die. The plugin never auto-closes OpenCode or
-    // restarts the terminal: if every route is limited the error is left as-is
-    // and `/warpkit-warp-restart` is available as an explicit full restart.
+    // restarts the terminal: while retries remain it keeps the step hidden
+    // behind a delayed retry, and if every route is still limited a
+    // background guardian keeps retrying with backoff and resumes the
+    // session with context once a free route appears. `/warpkit-warp-restart`
+    // remains available as an explicit full restart.
     // After an explicit plugin-led restart, a deferred pass re-prompts only
     // the children that OpenCode's own boot sweep did NOT already resume,
     // carrying their original task context so they continue the right work
@@ -436,13 +454,25 @@ export default {
       }
     };
 
+    // A recently verified rotation only coalesces bursts of quota errors from
+    // the same moment (parent + children). It must be short: a free route can
+    // be consumed again within a couple of minutes, and a stale cache would
+    // make the plugin think it already rotated while the limit is back.
+    const ROTATE_OK_COOLDOWN_MS = 20000;
     const ROTATE_FAIL_COOLDOWN_MS = 30000;
-    const ensureRotated = (source) =>
+    // Delayed hidden retries while the session step is still retryable. The
+    // guardian takes over with its own backoff once these run out.
+    const FAIL_RETRY_DELAYS_MS = [30000, 90000, 180000];
+    const BUSY_RETRY_DELAYS_MS = [10000, 20000, 30000];
+    const retryDelayFor = (delays, attempt) =>
+      delays[Math.min(Math.max(attempt - 1, 0), delays.length - 1)];
+
+    const ensureRotated = (source, opts = {}) =>
       G.flight.run('rotate', async () => {
-        if (Date.now() - G.lastRotateOkAt < 600000) {
+        if (!opts.bypassCooldown && Date.now() - G.lastRotateOkAt < ROTATE_OK_COOLDOWN_MS) {
           return { ok: true, text: 'recent in-place rotation already verified free' };
         }
-        if (Date.now() - G.lastRotateFailAt < ROTATE_FAIL_COOLDOWN_MS) {
+        if (!opts.bypassCooldown && Date.now() - G.lastRotateFailAt < ROTATE_FAIL_COOLDOWN_MS) {
           autoLog(`${source}: recent in-place rotation failed; keeping OpenCode open (skip)`);
           return { ok: false, skipped: true, text: 'recent in-place rotation failed' };
         }
@@ -454,7 +484,8 @@ export default {
           G.lastRotateFailAt = 0;
           autoLog(`${source}: in-place rotation verified free`);
         } else if (r.busy) {
-          G.lastRotateFailAt = Date.now();
+          // Another reset holds the lock: not a route failure, so don't arm
+          // the failure cooldown. Callers wait or let their own flow finish.
           autoLog(`${source}: another WARP reset is running; keeping OpenCode open`);
         } else {
           G.lastRotateFailAt = Date.now();
@@ -502,9 +533,11 @@ export default {
       } catch (_) {}
     };
 
-    // Retry hook path: rotate in place, then flip this step to retry. Never
-    // closes OpenCode or restarts the terminal; if every exit is limited the
-    // session simply stays open so the user can retry later or wait for quota.
+    // Retry hook path: rotate in place, then flip this step to retry. When the
+    // rotation finds no free route, keep the step hidden behind a delayed
+    // retry while flips remain; once the cap is reached hand the session to
+    // the background guardian, which keeps trying with backoff and resumes it
+    // automatically when a route frees up. Never closes OpenCode.
     const handleQuotaRetry = async (event) => {
       const source = `retry:${(event && event.error && event.error.type) || ''}`;
       try {
@@ -512,64 +545,137 @@ export default {
         const sessionID = event && event.sessionID;
         await snapshotFor(sessionID);
         if (sessionID && !G.flips.tryFlip(sessionID)) {
-          autoLog(`${source}: retry cap reached for ${sessionID}; keeping session open`);
+          autoLog(`${source}: hidden retry cap reached for ${sessionID}; handing to background recovery`);
+          if (guardian) guardian.requestRecovery(sessionID, source);
           return;
         }
-        const r = await ensureRotated(source);
+        const flipsUsed = sessionID ? G.flips.count(sessionID) : 1;
+        const r = await ensureRotated(source, { bypassCooldown: flipsUsed > 1 });
         if (r.ok) {
+          if (sessionID && guardian) guardian.clearPending(sessionID);
           event.decision = { retry: true, delay: 2000 };
           autoLog(`${source}: decision flipped to retry for ${sessionID}`);
-        } else {
-          if (sessionID) G.flips.refund(sessionID);
-          autoLog(`${source}: reset unavailable; leaving session open`);
+          return;
         }
+        if (!sessionID) {
+          autoLog(`${source}: reset unavailable; leaving session open`);
+          return;
+        }
+        const attempt = Math.min(flipsUsed, MAX_FLIPS);
+        const waitMs = retryDelayFor(r.busy ? BUSY_RETRY_DELAYS_MS : FAIL_RETRY_DELAYS_MS, attempt);
+        event.decision = { retry: true, delay: waitMs };
+        autoLog(
+          `${source}: ${r.busy ? 'another reset is running' : 'no free route yet'}; hidden retry ${attempt}/${MAX_FLIPS} in ${Math.round(waitMs / 1000)}s for ${sessionID}`,
+        );
       } catch (e) {
         autoLog(`${source}: handler failed: ${errMsg(e)}`);
+      }
+    };
+
+    // Shared resume pass: re-prompt the trigger session and any
+    // terminally-failed children that are still idle/failed. Context is
+    // carried from the snapshot; each entry is attempt-capped.
+    const resumeFromEntries = async (sessionID, entries, source) => {
+      const targets = new Map();
+      targets.set(sessionID, null);
+      for (const e of entries) targets.set(e.sessionID, e);
+      let resumed = 0;
+      for (const [sid, entry] of targets) {
+        if (!sid || resumeRecently(sid)) continue;
+        const info = await getSessionInfo(sid);
+        // Don't re-prompt a session that is already done or busy again.
+        if (sessionOutcome(info) === 'succeeded') {
+          dropSnapshotEntry(sid);
+          continue;
+        }
+        const verdict = classifyForResume(info, (entry && entry.attempts) || 0);
+        if (verdict !== 'resume') {
+          autoLog(`${source}: ${sid} verdict ${verdict}; skipped`);
+          dropSnapshotEntry(sid);
+          continue;
+        }
+        const task = (entry && entry.task) || null;
+        if (await resumeSynthetic(sid, source, task)) {
+          G.flips.reset(sid);
+          bumpSnapshotAttempt(sid);
+          autoLog(`${source}: resumed ${sid} in place`);
+          resumed++;
+        } else {
+          bumpSnapshotAttempt(sid);
+        }
+      }
+      return resumed;
+    };
+
+    const recoverSession = async (sessionID, source) => {
+      try {
+        if (!readState().autoReset || !sessionID) return false;
+        const info = await getSessionInfo(sessionID);
+        if (sessionOutcome(info) === 'succeeded') {
+          dropSnapshotEntry(sessionID);
+          return false;
+        }
+        const entries = await snapshotFor(sessionID);
+        return (await resumeFromEntries(sessionID, entries, source)) > 0;
+      } catch (e) {
+        autoLog(`${source}: recovery resume failed for ${sessionID}: ${errMsg(e)}`);
+        return false;
       }
     };
 
     // step.failed path: the session settled terminally (retry hook exhausted
     // or bypassed). Rotate in place, then re-prompt the session and any
     // terminally-failed children — still no restart, so nothing goes stale.
+    // If rotation fails, schedule background recovery instead of giving up.
     const rescueFailed = async (sessionID, source) => {
       try {
         if (!readState().autoReset || !sessionID) return;
         const entries = await snapshotFor(sessionID);
         const r = await ensureRotated(source);
         if (!r.ok) {
-          autoLog(`${source}: reset unavailable; leaving session open`);
+          if (guardian) guardian.requestRecovery(sessionID, source);
+          autoLog(`${source}: reset unavailable; keeping session open and scheduling background recovery`);
           return;
         }
-        const targets = new Map();
-        targets.set(sessionID, null);
-        for (const e of entries) targets.set(e.sessionID, e);
-        for (const [sid, entry] of targets) {
-          if (!sid || resumeRecently(sid)) continue;
-          const info = await getSessionInfo(sid);
-          // Don't re-prompt a session that is already done or busy again.
-          if (sessionOutcome(info) === 'succeeded') {
-            dropSnapshotEntry(sid);
-            continue;
-          }
-          const verdict = classifyForResume(info, (entry && entry.attempts) || 0);
-          if (verdict !== 'resume') {
-            autoLog(`${source}: ${sid} verdict ${verdict}; skipped`);
-            dropSnapshotEntry(sid);
-            continue;
-          }
-          const task = (entry && entry.task) || null;
-          if (await resumeSynthetic(sid, source, task)) {
-            G.flips.reset(sid);
-            bumpSnapshotAttempt(sid);
-            autoLog(`${source}: resumed ${sid} in place`);
-          } else {
-            bumpSnapshotAttempt(sid);
-          }
-        }
+        if (guardian) guardian.clearPending(sessionID);
+        await resumeFromEntries(sessionID, entries, source);
       } catch (e) {
         autoLog(`${source}: rescue failed: ${errMsg(e)}`);
       }
     };
+
+    // Start the background guardian once per server process. The health
+    // timer checks WARP/proxy (and repairs this process's proxy env); the
+    // recovery timer retries exhausted rotations with backoff and resumes
+    // waiting sessions through recoverSession. Dispose is ref-counted so
+    // unloading one location doesn't stop the guardian for another.
+    if (!guardian) {
+      guardian = createGuardian({
+        enabled: () => readState().autoReset,
+        // Background retries are already spacing attempts with backoff, so
+        // they bypass the short interactive failure cooldown.
+        rotate: (source) => ensureRotated(source, { bypassCooldown: true }),
+        onRecovered: async ({ sessionIDs, source }) => {
+          for (const sid of sessionIDs) await recoverSession(sid, source);
+        },
+        log: autoLog,
+      });
+      G.guardian = guardian;
+      G.guardianRefs = 1;
+      guardian.start();
+    } else {
+      G.guardianRefs = (G.guardianRefs || 1) + 1;
+    }
+    track({
+      dispose: () => {
+        const owner = guardian;
+        G.guardianRefs = Math.max(0, (G.guardianRefs || 1) - 1);
+        if (G.guardianRefs === 0 && G.guardian) {
+          try { G.guardian.stop(); } catch (_) {}
+          if (G.guardian === owner) G.guardian = null;
+        }
+      },
+    });
 
     // After a plugin-led restart (setup runs again in the new process),
     // re-prompt only children that OpenCode's own boot sweep did NOT already
@@ -759,7 +865,11 @@ export default {
               : input.input && typeof input.input.enabled === 'boolean' ? input.input.enabled
                 : undefined)
             : undefined;
-          if (typeof raw === 'boolean') return { enabled: setAutoReset(raw) };
+          if (typeof raw === 'boolean') {
+            const next = setAutoReset(raw);
+            if (!next) cancelGuardian('auto-reset turned off');
+            return { enabled: next };
+          }
           return { enabled: Boolean(readState().autoReset) };
         },
         runReset: async () => {
@@ -821,6 +931,7 @@ export default {
             const id = String(sid);
             G.flips.reset(id);
             G.resumedAt.delete(id);
+            if (guardian) guardian.clearPending(id);
             try {
               saveSnapshot(loadSnapshot().filter((e) => e.sessionID !== id));
             } catch (_) {}

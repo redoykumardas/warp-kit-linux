@@ -174,6 +174,22 @@ warpkit on          # enable automatic resets again
 error appears, WARP Kit rotates WARP in the background and tries to keep your
 session going.
 
+While auto-reset is on, a **background guardian** runs inside OpenCode:
+
+- Every 30 seconds it checks `warp-svc`, `warp-cli status`, and the local WARP
+  proxy. If WARP dropped or the proxy stopped answering, it reconnects and
+  verifies the route automatically.
+- If OpenCode was started from an old terminal without the WARP proxy
+  environment, it repairs the process proxy settings in place.
+- When a hidden retry finds no free route yet, it keeps retrying in the
+  background with bounded backoff (2, 5, 10, 15, then 20 minutes), then pauses
+  until you retry or send a new message. When a route frees up, the waiting
+  session is resumed automatically with its original task context.
+- It never closes OpenCode or your terminal. Only `/warpkit-warp-restart` /
+  `warpkit restart` does a full close-reset-reopen.
+- It remembers recently limited exits for 6 hours and skips them on later
+  rotations.
+
 Want to switch it off or on? From a terminal:
 
 ```bash
