@@ -436,7 +436,11 @@ test('non-root warpApply tries sudo -n, falls back to a manual command, and neve
   delete process.env.FAKE_SUDO_LOG
   assert.equal(result.ok, false)
   assert.match(result.text, /needs root privileges/)
-  assert.match(result.text, /sudo \/usr\/bin\/node .*warp-linux-cli\.mjs apply --mode KeysOnly --proxy '?http:\/\/\[redacted\]@127\.0\.0\.1:40000'?/)
+  assert.ok(
+    result.text.includes(`sudo ${process.execPath} `),
+    `manual command must use the current node binary:\n${result.text}`,
+  )
+  assert.match(result.text, /warp-linux-cli\.mjs apply --mode KeysOnly --proxy '?http:\/\/\[redacted\]@127\.0\.0\.1:40000'?/)
   assert.ok(!result.text.includes('bob'), 'proxy username must not leak')
   assert.ok(!result.text.includes('pw@'), 'proxy password must not leak')
   const logged = readText(sudoLog)
