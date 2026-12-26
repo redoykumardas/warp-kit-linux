@@ -236,7 +236,7 @@ from a terminal:
 | --- | --- |
 | `warpkit: command not found` | Open a new terminal so PATH reloads, or run `export PATH="$HOME/.local/bin:$PATH"` (rerun the installer if `~/.local/bin/warpkit` is missing). |
 | `warp-cli: command not found` | Run the installer again — WARP didn't finish installing. |
-| OpenCode doesn't show the `warpkit_reset` tool | Restart OpenCode. Check that `~/.config/opencode/opencode.json` lists `~/.local/share/warp-kit-linux` in `plugins`. |
+| OpenCode doesn't show the `warpkit_reset` tool | Restart OpenCode. Check that `~/.config/opencode/opencode.json` lists `~/.local/share/warp-kit-linux` in `plugin` (or `plugins` on newer OpenCode builds). |
 | Still limited after `keys` | Try `Use warpkit_reset action=apply mode=Full`. If every route is limited, wait for the daily reset (around 00:00 UTC). |
 | A reset asks for a password | Run the exact command the tool prints, or approve the desktop password prompt. |
 | Automatic reset feels risky | Turn it off with `/warpkit-autoreset off`. |
@@ -260,7 +260,7 @@ curl -fsSL https://raw.githubusercontent.com/redoykumardas/warp-kit-linux/main/s
 <details>
 <summary>Or do it manually</summary>
 
-1. Remove `~/.local/share/warp-kit-linux` from the `plugins` list in `~/.config/opencode/opencode.json`.
+1. Remove `~/.local/share/warp-kit-linux` from the `plugin` (or `plugins`) list in `~/.config/opencode/opencode.json`.
 2. Delete the plugin folder: `rm -rf ~/.local/share/warp-kit-linux`
 3. Remove the terminal command symlink: `rm -f ~/.local/bin/warpkit`
 4. Remove the `# >>> warp-kit proxy >>>` and `# >>> warp-kit path >>>` blocks from `~/.bashrc`, `~/.zshrc`, and `~/.profile`.

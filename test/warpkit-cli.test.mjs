@@ -430,7 +430,7 @@ test('doctor checks the installation and fails when WARP is disconnected', () =>
   assert.match(disconnected.stdout, /\[fail\] WARP status: Disconnected/)
   assert.match(disconnected.stdout, /check\(s\) failed/)
 
-  // Older installs / `opencode plugin` wrote the deprecated singular `plugin` key.
+  // Different OpenCode releases read `plugin` or `plugins`; accept either.
   writeFileSync(
     join(configDir, 'opencode.json'),
     JSON.stringify({ plugin: [REPO_ROOT] }, null, 2) + '\n',

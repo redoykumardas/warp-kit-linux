@@ -173,23 +173,19 @@ if (fs.existsSync(file)) {
   if (!fs.existsSync(backup)) fs.copyFileSync(file, backup);
   console.log('Backed up config to ' + backup);
 }
-const current = Array.isArray(config.plugins) ? config.plugins : [];
-const legacy = Array.isArray(config.plugin) ? config.plugin : [];
+const oldList = Array.isArray(config.plugin) ? config.plugin : [];
+const newList = Array.isArray(config.plugins) ? config.plugins : [];
 const oldWarpKit = (p) =>
   typeof p === 'string' && (/(^|[\\/])warp-kit-linux([\\/]|$)/i.test(p) ||
   /opencode-warp-kit|warp-kit-linux/i.test(p));
-const seen = new Set();
-const plugins = [];
-for (const entry of [...legacy, ...current]) {
-  if (typeof entry === 'string') {
-    if (oldWarpKit(entry) || seen.has(entry)) continue;
-    seen.add(entry);
-  }
-  plugins.push(entry);
-}
-plugins.push(pluginPath);
-config.plugins = plugins;
-if ('plugin' in config) delete config.plugin;
+// Stable OpenCode reads the top-level `plugin` key; keep any other entries
+// in the newer `plugins` array untouched while moving Warp Kit to `plugin`.
+const pluginList = oldList.filter((entry) => !oldWarpKit(entry));
+pluginList.push(pluginPath);
+config.plugin = pluginList;
+const remainingNew = newList.filter((entry) => !oldWarpKit(entry));
+if (remainingNew.length) config.plugins = remainingNew;
+else if ('plugins' in config) delete config.plugins;
 fs.writeFileSync(file, JSON.stringify(config, null, 2) + '\n');
 console.log('Added plugin: ' + pluginPath);
 NODE
