@@ -43,6 +43,7 @@ New route. Fresh limit. Keep typing.
 
 - [ ] Linux — **Kali, Debian, or Ubuntu** (the auto-installer uses `apt`)
 - [ ] OpenCode installed and signed in
+- [ ] Node.js 18+ available as `node` (the installer checks this first)
 - [ ] An internet connection
 - [ ] Your sudo password, once (for installing Cloudflare WARP)
 
