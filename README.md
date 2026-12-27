@@ -51,195 +51,26 @@ That's it. No technical skills needed.
 
 ---
 
-## 🚀 Install — 3 easy steps (~2 minutes)
+## 🚀 Quick install — one command
 
-### Step 1 — Copy this prompt into OpenCode 🤖
-
-Paste it as a normal message. OpenCode (or any AI agent that can run terminal
-commands) does the heavy lifting for you:
-
-```text
-Install WARP Kit for OpenCode on this Linux machine.
-
-Project: https://github.com/redoykumardas/warp-kit-linux
-
-Run this command in the terminal:
+```bash
 curl -fsSL https://raw.githubusercontent.com/redoykumardas/warp-kit-linux/main/scripts/quick-install-linux.sh | bash
-
-If sudo asks for a password, tell me to enter it in the terminal.
-When it finishes, verify the install with:
-node --input-type=module -e "import { pathToFileURL } from 'node:url'; const m = await import(pathToFileURL(process.env.HOME + '/.local/share/warp-kit-linux/lib/warp.mjs').href); console.log(m.warpStatus().text)"
-
-Then tell me to restart OpenCode. If anything fails, diagnose it and fix it.
 ```
 
-> **Prefer doing it yourself?** Open a terminal and run the one-liner directly:
->
-> ```bash
-> curl -fsSL https://raw.githubusercontent.com/redoykumardas/warp-kit-linux/main/scripts/quick-install-linux.sh | bash
-> ```
->
-> **Safety first?** Read the script before running it:
->
-> ```bash
-> curl -fsSL -o /tmp/quick-install-linux.sh https://raw.githubusercontent.com/redoykumardas/warp-kit-linux/main/scripts/quick-install-linux.sh
-> less /tmp/quick-install-linux.sh   # read it, press q to quit
-> bash /tmp/quick-install-linux.sh
-> ```
->
-> Run `bash /tmp/quick-install-linux.sh --help` to see all options.
+If sudo asks for your password, type it in the terminal.
 
-### Step 2 — Type your sudo password if asked 🔑
+### What the installer does
 
-The installer may ask for your password once to install Cloudflare WARP.
-Type it in the terminal (characters stay hidden — that's normal) and press Enter.
+1. Installs Cloudflare WARP (if it wasn't already there)
+2. Connects WARP in local proxy mode on `127.0.0.1:40000`
+3. Installs the plugin into `~/.local/share/warp-kit-linux`
+4. Adds the plugin to `~/.config/opencode/opencode.json` — and backs up your config first
+5. Turns **auto-reset ON**
+6. Adds WARP proxy settings to your shell startup files
+7. Installs the `warpkit` command in `~/.local/bin` (and adds it to your shell PATH)
+8. Checks that WARP is **Connected** ✅
 
-### Step 3 — Restart OpenCode & open a new terminal ♻️
-
-Close OpenCode completely and open it again. Open a **new terminal** too, so the
-proxy settings load.
-
-### What the installer did for you 👀
-
-1. Installed Cloudflare WARP (if it wasn't already there)
-2. Connected WARP in local proxy mode on `127.0.0.1:40000`
-3. Installed the plugin into `~/.local/share/warp-kit-linux`
-4. Added the plugin to `~/.config/opencode/opencode.json` — and backed up your config first
-5. Turned **auto-reset ON**
-6. Added WARP proxy settings to your shell startup files
-7. Installed the `warpkit` command in `~/.local/bin` (and added it to your shell PATH)
-8. Checked that WARP is **Connected** ✅
-
----
-
-## 🛠️ Manual install — step by step (no installer script)
-
-Use this if you want to do each step yourself. Run these in a normal terminal
-(not as root). OpenCode should be installed and signed in already.
-
-### 1. Install prerequisites
-
-```bash
-sudo apt-get update
-sudo apt-get install -y git curl ca-certificates gnupg
-node --version
-```
-
-`node --version` must be **v18 or newer**. If Node.js is missing or older, install
-Node.js 18+ with your distro's package manager first.
-
-### 2. Clone the plugin and install the `warpkit` command
-
-```bash
-git clone https://github.com/redoykumardas/warp-kit-linux.git "$HOME/.local/share/warp-kit-linux"
-chmod +x "$HOME/.local/share/warp-kit-linux/bin/warpkit.mjs"
-mkdir -p "$HOME/.local/bin"
-ln -sfn "$HOME/.local/share/warp-kit-linux/bin/warpkit.mjs" "$HOME/.local/bin/warpkit"
-```
-
-### 3. Install and connect Cloudflare WARP in proxy mode
-
-Skip the first command if `warp-cli` and `warp-svc` are already installed.
-
-```bash
-bash "$HOME/.local/share/warp-kit-linux/scripts/install-cloudflare-warp-linux.sh"
-sudo systemctl enable --now warp-svc
-warp-cli --accept-tos --no-ansi registration show >/dev/null 2>&1 || warp-cli --accept-tos --no-ansi registration new
-warp-cli --accept-tos --no-ansi proxy port 40000
-warp-cli --accept-tos --no-ansi mode proxy
-warp-cli --accept-tos --no-ansi connect
-warp-cli --accept-tos --no-ansi status
-```
-
-Wait until the last command says **Connected**.
-
-### 4. Register the plugin in OpenCode
-
-Back up `opencode.json` first, then create it if it does not exist:
-
-```bash
-mkdir -p "$HOME/.config/opencode"
-if [ -f "$HOME/.config/opencode/opencode.json" ]; then
-  cp "$HOME/.config/opencode/opencode.json" \
-    "$HOME/.config/opencode/opencode.json.warpkit-bak.$(date +%Y%m%d%H%M%S)"
-else
-  printf '{\n  "plugin": ["%s"]\n}\n' \
-    "$HOME/.local/share/warp-kit-linux" > "$HOME/.config/opencode/opencode.json"
-fi
-```
-
-If `opencode.json` already existed, open it in an editor and add the absolute
-path `$HOME/.local/share/warp-kit-linux` to the top-level `plugin` array
-(keep all other settings and plugins). Newer OpenCode builds may use `plugins`;
-WARP Kit should be added to `plugin` so both old and new builds read it.
-
-### 5. Turn auto-reset ON
-
-```bash
-node --input-type=module <<'NODE'
-import { pathToFileURL } from 'node:url';
-import path from 'node:path';
-const dir = path.join(process.env.HOME, '.local', 'share', 'warp-kit-linux');
-const store = await import(pathToFileURL(path.join(dir, 'lib', 'store.mjs')).href);
-store.setAutoReset(true);
-console.log('Auto-reset: ON');
-NODE
-```
-
-### 6. Add the WARP proxy and PATH to your shell startup files
-
-Run this once. It updates existing `~/.bashrc`, `~/.zshrc`, and `~/.profile`;
-if none exist, it creates `~/.profile`.
-
-```bash
-if [ ! -f "$HOME/.bashrc" ] && [ ! -f "$HOME/.zshrc" ] && [ ! -f "$HOME/.profile" ]; then
-  : > "$HOME/.profile"
-fi
-for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"; do
-  [ -f "$rc" ] || continue
-  if ! grep -qF '# >>> warp-kit proxy >>>' "$rc"; then
-    cat >> "$rc" <<EOF
-
-# >>> warp-kit proxy >>>
-export HTTP_PROXY="\${HTTP_PROXY:-http://127.0.0.1:40000}"
-export HTTPS_PROXY="\${HTTPS_PROXY:-http://127.0.0.1:40000}"
-export WARP_KIT_PROXY="\${WARP_KIT_PROXY:-http://127.0.0.1:40000}"
-export NO_PROXY="127.0.0.1,localhost,::1"
-export no_proxy="\$NO_PROXY"
-opencode() {
-  HTTP_PROXY="http://127.0.0.1:40000" \
-  HTTPS_PROXY="http://127.0.0.1:40000" \
-  WARP_KIT_PROXY="http://127.0.0.1:40000" \
-  NO_PROXY="127.0.0.1,localhost,::1" \
-  no_proxy="127.0.0.1,localhost,::1" \
-  command opencode "\$@"
-}
-# <<< warp-kit proxy <<<
-EOF
-  fi
-  if ! grep -qF '# >>> warp-kit path >>>' "$rc"; then
-    cat >> "$rc" <<EOF
-
-# >>> warp-kit path >>>
-case ":\$PATH:" in
-  *":$HOME/.local/bin:"*) ;;
-  *) export PATH="$HOME/.local/bin:\$PATH" ;;
-esac
-# <<< warp-kit path <<<
-EOF
-  fi
-done
-```
-
-### 7. Verify and restart OpenCode
-
-```bash
-export PATH="$HOME/.local/bin:$PATH"
-warpkit status
-```
-
-Open a new terminal, close OpenCode completely, and reopen it. You should see
-`Status update: Connected` and `Auto-reset: ON`.
+Then **restart OpenCode completely** and open a **new terminal**.
 
 ---
 
@@ -376,121 +207,27 @@ from a terminal:
 
 ---
 
-## 🧹 Uninstall (complete cleanup)
+## 🧹 Quick uninstall — one command
 
-Close OpenCode and any running `warpkit` command first, then open a terminal.
-
-### One command — complete uninstall
+Close OpenCode and any running `warpkit` command first, then run:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/redoykumardas/warp-kit-linux/main/scripts/uninstall-linux.sh | bash
 ```
 
-This removes **every WARP Kit file**:
+This removes every WARP Kit file: plugin folder, `warpkit` command, OpenCode config entries and backups, state/snapshots, runtime and temp logs, shell startup blocks, and `/var/lib/warpkit`. It also removes Cloudflare WARP if WARP Kit installed it.
 
-- the plugin folder `~/.local/share/warp-kit-linux` and the `~/.local/bin/warpkit` symlink
-- WARP Kit from `plugin` and `plugins` in `~/.config/opencode/opencode.json`, plus WARP Kit config backups
-- plugin state and snapshots in `~/.config/opencode/warp-kit/`
-- runtime files in `~/.local/state/opencode/warpkit-*`
-- temporary logs in `${TMPDIR:-/tmp}/warpkit-*`
-- the `# >>> warp-kit proxy >>>` and `# >>> warp-kit path >>>` blocks from `~/.bashrc`, `~/.zshrc`, and `~/.profile`
-- `/var/lib/warpkit` (WARP reset backups and logs; uses `sudo`)
-- Cloudflare WARP itself **if WARP Kit installed it** (package, apt repo, keyring, state and logs)
-
-If Cloudflare WARP was already installed before WARP Kit, it is kept by default.
-
-Want to remove **pre-existing Cloudflare WARP too**?
+If Cloudflare WARP was already installed before WARP Kit, it is kept by default. To remove pre-existing Cloudflare WARP too (purges `cloudflare-mesh` and removes its apt repo, keyring, state, and logs):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/redoykumardas/warp-kit-linux/main/scripts/uninstall-linux.sh | bash -s -- --remove-warp
 ```
 
-This purges `cloudflare-mesh` and also removes
-`/etc/apt/sources.list.d/cloudflare-client.list`,
-`/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg`,
-`/var/lib/cloudflare-warp`, and `/var/log/cloudflare-warp`.
-
-Want to keep Cloudflare WARP even if WARP Kit installed it?
+To keep Cloudflare WARP even if WARP Kit installed it:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/redoykumardas/warp-kit-linux/main/scripts/uninstall-linux.sh | bash -s -- --keep-warp
 ```
-
-### Manual uninstall — step by step
-
-1. **Close OpenCode** completely and stop any running `warpkit` command.
-
-2. **Remove WARP Kit from OpenCode config.** Edit
-   `~/.config/opencode/opencode.json` and delete every entry pointing to
-   `~/.local/share/warp-kit-linux` (or `warp-kit-linux`) from `plugin` and
-   `plugins`. If nothing else is left in the file (or only `$schema`), delete
-   the file. Then remove WARP Kit config backups:
-
-   ```bash
-   rm -f ~/.config/opencode/opencode.json.warpkit-bak.*
-   grep -l -E 'warp-kit-linux|opencode-warp-kit' \
-     ~/.config/opencode/opencode.json.bak.* 2>/dev/null | xargs -r rm -f -- || true
-   ```
-
-3. **Delete the plugin folder and terminal command symlink:**
-
-   ```bash
-   rm -f ~/.local/bin/warpkit
-   rm -rf ~/.local/share/warp-kit-linux
-   ```
-
-4. **Delete state, snapshots, runtime files, and temporary logs:**
-
-   ```bash
-   rm -rf ~/.config/opencode/warp-kit
-   rm -f ~/.local/state/opencode/warpkit-*
-   rm -rf "${TMPDIR:-/tmp}"/warpkit-auto.log \
-     "${TMPDIR:-/tmp}"/warpkit-reset-*.log \
-     "${TMPDIR:-/tmp}"/warpkit-probe-*
-   ```
-
-5. **Delete the WARP Kit blocks from your shell startup files:**
-
-   ```bash
-   for rc in ~/.bashrc ~/.zshrc ~/.profile; do
-     [ -f "$rc" ] || continue
-     sed -i '/^# >>> warp-kit proxy >>>$/,/^# <<< warp-kit proxy <<<$/d; /^# >>> warp-kit path >>>$/,/^# <<< warp-kit path <<<$/d' "$rc"
-   done
-   [ -f ~/.profile ] && ! grep -q '[^[:space:]]' ~/.profile && rm -f ~/.profile
-   rmdir ~/.config/opencode ~/.local/state/opencode ~/.local/bin \
-     ~/.local/share 2>/dev/null || true
-   ```
-
-6. **Delete root-owned WARP Kit backups and reset logs:**
-
-   ```bash
-   sudo rm -rf /var/lib/warpkit
-   ```
-
-7. **Optional — remove Cloudflare WARP completely too:**
-
-   ```bash
-   warp-cli --accept-tos disconnect 2>/dev/null || true
-   sudo systemctl disable --now warp-svc 2>/dev/null || true
-   sudo apt-get purge -y cloudflare-mesh
-   sudo rm -f /etc/apt/sources.list.d/cloudflare-client.list \
-     /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
-   sudo rm -rf /var/lib/cloudflare-warp /var/log/cloudflare-warp
-   sudo systemctl daemon-reload
-   ```
-
-8. **Verify nothing is left behind:**
-
-   ```bash
-   command -v warpkit || echo "warpkit: gone"
-   for p in ~/.local/share/warp-kit-linux ~/.config/opencode/warp-kit \
-     ~/.local/state/opencode/warpkit-* ~/.local/bin/warpkit /var/lib/warpkit; do
-     [ -e "$p" ] && echo "LEFT: $p"
-   done
-   find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'warpkit-*' -print
-   ```
-
-   You should only see `warpkit: gone` and no `LEFT:` or `warpkit-*` lines.
 
 ---
 
