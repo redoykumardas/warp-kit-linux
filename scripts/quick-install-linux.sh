@@ -49,6 +49,8 @@ die() { printf '\033[1;31m[warp-kit] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 
 [ "$(uname -s)" = "Linux" ] || die "This installer is for Linux only."
 command -v node >/dev/null 2>&1 || die "Node.js is required. Install Node.js 18+ first."
+node -e 'const m = process.versions.node.split(".").map(Number); if (m[0] < 18) process.exit(1)' \
+  || die "Node.js 18+ is required. Current version: $(node --version 2>/dev/null || echo unknown)"
 command -v git >/dev/null 2>&1 || die "git is required. Install git first (e.g. sudo apt-get install -y git)."
 
 if ! command -v apt-get >/dev/null 2>&1 && ! command -v warp-cli >/dev/null 2>&1; then
@@ -92,6 +94,11 @@ else
   git clone --quiet "$REPO_URL" "$INSTALL_DIR"
 fi
 [ -f "$INSTALL_DIR/lib/warp.mjs" ] || die "Plugin files are incomplete in $INSTALL_DIR"
+# Preserve the ownership marker from a previous WARP Kit install so uninstall
+# still knows it is allowed to remove WARP automatically.
+if [ -f "$INSTALL_DIR/.warpkit-warp-installed" ]; then
+  log "Keeping existing marker: WARP was installed by WARP Kit"
+fi
 
 # ---------------------------------------------------------------------------
 # 1b. Install the `warpkit` terminal command
@@ -114,8 +121,9 @@ fi
 if ! command -v warp-cli >/dev/null 2>&1 || ! command -v warp-svc >/dev/null 2>&1; then
   log "Installing Cloudflare WARP (you may be asked for your sudo password)..."
   run_root bash "$INSTALL_DIR/scripts/install-cloudflare-warp-linux.sh"
+  touch "$INSTALL_DIR/.warpkit-warp-installed"
 else
-  log "Cloudflare WARP is already installed"
+  log "Cloudflare WARP is already installed (uninstall will keep it unless --remove-warp)"
 fi
 
 command -v systemctl >/dev/null 2>&1 || die "systemd/systemctl is required."
@@ -155,6 +163,9 @@ log "WARP is connected"
 # ---------------------------------------------------------------------------
 log "Updating OpenCode config..."
 mkdir -p "$CONFIG_DIR"
+if [ ! -f "$CONFIG_FILE" ]; then
+  touch "$INSTALL_DIR/.warpkit-config-created"
+fi
 WARPKIT_CONFIG_FILE="$CONFIG_FILE" WARPKIT_PLUGIN_PATH="$INSTALL_DIR" node <<'NODE'
 const fs = require('fs');
 const file = process.env.WARPKIT_CONFIG_FILE;
@@ -169,7 +180,7 @@ if (fs.existsSync(file)) {
     process.exit(1);
   }
   const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
-  const backup = file + '.bak.' + stamp;
+  const backup = file + '.warpkit-bak.' + stamp;
   if (!fs.existsSync(backup)) fs.copyFileSync(file, backup);
   console.log('Backed up config to ' + backup);
 }
@@ -227,14 +238,22 @@ opencode() {
   command opencode \"\$@\"
 }
 $BLOCK_END"
-remove_proxy_block() {
-  local rc="$1" tmp
-  grep -qF "$BLOCK_START" "$rc" || return 0
+remove_block() {
+  local rc="$1" start="$2" end="$3" tmp
+  [ -f "$rc" ] || return 0
+  grep -qF "$start" "$rc" || return 0
   tmp="$(mktemp)"
-  awk '
-    /^# >>> warp-kit proxy >>>$/ { skip = 1; next }
-    /^# <<< warp-kit proxy <<<$/ { skip = 0; next }
-    !skip { print }
+  awk -v start="$start" -v end="$end" '
+    {
+      if ($0 == start) {
+        skip = 1
+        if (n > 0 && out[n] == "") n--
+        next
+      }
+      if ($0 == end) { skip = 0; next }
+      if (!skip) out[++n] = $0
+    }
+    END { for (i = 1; i <= n; i++) print out[i] }
   ' "$rc" > "$tmp"
   cat -- "$tmp" > "$rc"
   rm -f -- "$tmp"
@@ -243,12 +262,13 @@ touched=0
 for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"; do
   [ -f "$rc" ] || continue
   touched=1
-  remove_proxy_block "$rc"
+  remove_block "$rc" "$BLOCK_START" "$BLOCK_END"
   printf '\n%s\n' "$BLOCK" >> "$rc"
   log "Updated $rc"
 done
 if [ "$touched" -eq 0 ]; then
   printf '%s\n' "$BLOCK" > "$HOME/.profile"
+  touch "$INSTALL_DIR/.warpkit-profile-created"
   log "Created $HOME/.profile"
 fi
 
@@ -261,21 +281,9 @@ case \":\$PATH:\" in
   *) export PATH=\"$BIN_DIR:\$PATH\" ;;
 esac
 $PATH_BLOCK_END"
-remove_path_block() {
-  local rc="$1" tmp
-  grep -qF "$PATH_BLOCK_START" "$rc" || return 0
-  tmp="$(mktemp)"
-  awk '
-    /^# >>> warp-kit path >>>$/ { skip = 1; next }
-    /^# <<< warp-kit path <<<$/ { skip = 0; next }
-    !skip { print }
-  ' "$rc" > "$tmp"
-  cat -- "$tmp" > "$rc"
-  rm -f -- "$tmp"
-}
 for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"; do
   [ -f "$rc" ] || continue
-  remove_path_block "$rc"
+  remove_block "$rc" "$PATH_BLOCK_START" "$PATH_BLOCK_END"
   printf '\n%s\n' "$PATH_BLOCK" >> "$rc"
   log "Added $BIN_DIR to PATH in $rc"
 done

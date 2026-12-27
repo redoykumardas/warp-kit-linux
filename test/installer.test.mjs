@@ -25,7 +25,7 @@ const UNINSTALL_SCRIPT = join(REPO_ROOT, 'scripts', 'uninstall-linux.sh')
 const WARP_INSTALL_SCRIPT = join(REPO_ROOT, 'scripts', 'install-cloudflare-warp-linux.sh')
 const BASE_PATH = process.env.PATH || ''
 const NODE_DIR = dirname(process.execPath)
-const STAMP_RE = /\.bak\.\d{14}$/
+const STAMP_RE = /\.warpkit-bak\.\d{14}$/
 
 let root
 let f
@@ -69,6 +69,13 @@ function makeFixture(opts = {}) {
     tmp: join(base, 'tmp'),
   }
   for (const d of Object.values(dirs)) mkdirSync(d, { recursive: true })
+  const systemPaths = {
+    systemRoot: join(base, 'system-root'),
+    warpState: join(base, 'warp-state'),
+    warpLogs: join(base, 'warp-logs'),
+    warpSource: join(base, 'cloudflare-client.list'),
+    warpKeyring: join(base, 'cloudflare-warp-archive-keyring.gpg'),
+  }
   const calls = join(base, 'calls.log')
   const aptCalls = join(base, 'apt-calls.log')
   const sudoCalls = join(base, 'sudo-calls.log')
@@ -153,13 +160,18 @@ function makeFixture(opts = {}) {
     WARPKIT_INSTALL_DIR: dirs.installDir,
     WARPKIT_BIN_DIR: dirs.binDir,
     WARPKIT_REPO_URL: 'https://example.invalid/never-cloned.git',
+    WARPKIT_SYSTEM_ROOT: systemPaths.systemRoot,
+    WARPKIT_WARP_STATE_DIR: systemPaths.warpState,
+    WARPKIT_WARP_LOG_DIR: systemPaths.warpLogs,
+    WARPKIT_WARP_SOURCE_LIST: systemPaths.warpSource,
+    WARPKIT_WARP_KEYRING: systemPaths.warpKeyring,
     FAKE_STATE_DIR: fakeState,
     FAKE_CALLS: calls,
     FAKE_APT_CALLS: aptCalls,
     FAKE_SUDO_CALLS: sudoCalls,
   }
   for (const key of ['DISPLAY', 'WAYLAND_DISPLAY', 'WARP_KIT_STATE_DIR']) delete envBase[key]
-  return { ...dirs, fakeState, calls, aptCalls, sudoCalls, env: envBase }
+  return { ...dirs, ...systemPaths, fakeState, calls, aptCalls, sudoCalls, env: envBase }
 }
 
 function runScript(script, args, fixture = f, envExtra = {}) {
@@ -192,7 +204,7 @@ function seedRc(files = ['.bashrc', '.zshrc', '.profile']) {
 function configBackups(fixture = f) {
   const dir = dirname(configPath(fixture))
   if (!existsSync(dir)) return []
-  return readdirSync(dir).filter((name) => name.startsWith('opencode.json.bak.') && STAMP_RE.test(name))
+  return readdirSync(dir).filter((name) => name.startsWith('opencode.json.warpkit-bak.') && STAMP_RE.test(name))
 }
 
 function assertBashSyntax(file) {
@@ -313,6 +325,15 @@ test('quick installer creates .profile when no shell rc exists and preserves man
   assert.match(profile, /# >>> warp-kit proxy >>>/)
   assert.match(profile, /# >>> warp-kit path >>>/)
   assertBashSyntax(join(home, '.profile'))
+
+  // Uninstall must remove the created profile, empty config, and all state.
+  const uninstall = runScript(UNINSTALL_SCRIPT, [], fresh)
+  assert.equal(uninstall.status, 0, `${uninstall.stdout}\n${uninstall.stderr}`)
+  assert.equal(existsSync(join(home, '.profile')), false)
+  assert.equal(existsSync(f.installDir), false)
+  assert.equal(existsSync(join(f.binDir, 'warpkit')), false)
+  assert.equal(existsSync(join(f.xdgConfig, 'opencode', 'opencode.json')), false)
+  assert.equal(existsSync(join(f.xdgConfig, 'opencode', 'warp-kit')), false)
 })
 
 test('quick installer handles help, bad options, non-Linux, unsafe folders, and malformed config', () => {
@@ -359,7 +380,7 @@ test('installer failure in WARP verification exits non-zero without showing a fa
   assert.doesNotMatch(res.stdout, /Done! WARP Kit is installed/)
 })
 
-test('uninstaller removes stable plugin and legacy plugins entries, symlink, folder, and shell blocks', () => {
+test('uninstaller removes every WARP Kit artifact and restores shell files', () => {
   copyFixture(f.installDir)
   seedRc()
   writeConfig(f, {
@@ -374,10 +395,31 @@ test('uninstaller removes stable plugin and legacy plugins entries, symlink, fol
   assert.deepEqual(installed.plugin, ['@existing/plugin', f.installDir])
   assert.ok(installed.plugin.includes(f.installDir))
 
+  // Simulate runtime artifacts produced after install.
+  writeFileSync(join(f.xdgConfig, 'opencode', 'warp-kit', 'subagent-snapshot.json'), '[]\n')
+  mkdirSync(join(f.xdgState, 'opencode'), { recursive: true })
+  for (const name of ['warpkit-reset.lock', 'warpkit-bad-ips.json', 'warpkit-usage-reset', 'warpkit-opencode-launch.log']) {
+    writeFileSync(join(f.xdgState, 'opencode', name), 'runtime\n')
+  }
+  writeFileSync(join(f.tmp, 'warpkit-auto.log'), 'auto\n')
+  writeFileSync(join(f.tmp, 'warpkit-reset-20260101-000000.log'), 'reset\n')
+  mkdirSync(join(f.tmp, 'warpkit-probe-123'), { recursive: true })
+  writeFileSync(join(f.tmp, 'warpkit-probe-123', 'file'), 'probe\n')
+  mkdirSync(join(f.systemRoot, 'backups', 'old'), { recursive: true })
+  writeFileSync(join(f.systemRoot, 'backups', 'old', 'manifest.json'), '{}\n')
+  mkdirSync(join(f.systemRoot, 'logs'), { recursive: true })
+  writeFileSync(join(f.systemRoot, 'logs', 'warp-reset.log'), 'log\n')
+  writeFileSync(
+    join(f.xdgConfig, 'opencode', 'opencode.json.bak.20260101000000'),
+    JSON.stringify({ plugin: ['/home/someone/warp-kit-linux'] }) + '\n',
+  )
+  const unrelatedLegacyBackup = join(f.xdgConfig, 'opencode', 'opencode.json.bak.20250101000000')
+  writeFileSync(unrelatedLegacyBackup, JSON.stringify({ theme: 'light' }) + '\n')
+
   const uninstall = runScript(UNINSTALL_SCRIPT, [])
   assert.equal(uninstall.status, 0, `${uninstall.stdout}\n${uninstall.stderr}`)
   assert.match(uninstall.stdout, /Removed WARP Kit from/)
-  assert.match(uninstall.stdout, /Done! WARP Kit is uninstalled/)
+  assert.match(uninstall.stdout, /Done! WARP Kit is completely uninstalled/)
 
   const config = JSON.parse(readText(configPath(f)))
   assert.equal(config.$schema, 'https://opencode.ai/config.json')
@@ -385,26 +427,37 @@ test('uninstaller removes stable plugin and legacy plugins entries, symlink, fol
   assert.deepEqual(config.plugin, ['@existing/plugin'])
   assert.deepEqual(config.plugins, ['@new/plugin'])
   assert.equal('plugins' in config, true)
-  assert.ok(configBackups(f).length >= 1)
-
+  assert.equal(configBackups(f).length, 0)
+  assert.equal(existsSync(unrelatedLegacyBackup), true)
+  assert.equal(existsSync(join(f.xdgConfig, 'opencode', 'opencode.json.bak.20260101000000')), false)
+  assert.equal(existsSync(join(f.xdgConfig, 'opencode', 'warp-kit')), false)
+  for (const name of ['warpkit-reset.lock', 'warpkit-bad-ips.json', 'warpkit-usage-reset', 'warpkit-opencode-launch.log']) {
+    assert.equal(existsSync(join(f.xdgState, 'opencode', name)), false)
+  }
+  assert.equal(existsSync(join(f.tmp, 'warpkit-auto.log')), false)
+  assert.equal(existsSync(join(f.tmp, 'warpkit-reset-20260101-000000.log')), false)
+  assert.equal(existsSync(join(f.tmp, 'warpkit-probe-123')), false)
+  assert.equal(existsSync(f.systemRoot), false)
   assert.equal(existsSync(f.installDir), false)
   assert.equal(existsSync(join(f.binDir, 'warpkit')), false)
+  assert.equal(existsSync(f.aptCalls), false, 'default uninstall must keep pre-existing WARP')
 
-  const proxyMarkers = /warp-kit proxy >>>/g
-  const pathMarkers = /warp-kit path >>>/g
+  const originalRc = {
+    bashrc: '# user bashrc\nexport USER_BASHRC=1\n',
+    zshrc: '# user zshrc\nexport USER_ZSHRC=1\n',
+    profile: '# user profile\nexport USER_PROFILE=1\n',
+  }
   for (const rc of ['bashrc', 'zshrc', 'profile']) {
     const file = join(f.home, `.${rc}`)
     const text = readText(file)
-    assert.match(text, new RegExp(`USER_${rc.toUpperCase()}=1`))
-    assert.equal((text.match(proxyMarkers) || []).length, 0)
-    assert.equal((text.match(pathMarkers) || []).length, 0)
+    assert.equal(text, originalRc[rc])
     assertBashSyntax(file)
   }
 
   // Second uninstall is a safe no-op.
   const again = runScript(UNINSTALL_SCRIPT, [])
   assert.equal(again.status, 0, `${again.stdout}\n${again.stderr}`)
-  assert.match(again.stdout, /No OpenCode config|not listed|No warpkit command|No plugin folder/)
+  assert.match(again.stdout, /No OpenCode config|not listed|No warpkit command|No plugin folder|No state folder/)
 })
 
 test('uninstaller removes legacy plugin key entries and leaves unrelated config alone', () => {
@@ -419,7 +472,7 @@ test('uninstaller removes legacy plugin key entries and leaves unrelated config 
   const config = JSON.parse(readText(configPath(f)))
   assert.deepEqual(config.plugin, ['@other/plugin'])
   assert.deepEqual(config.plugins, ['warp-kit-linux-helpers'])
-  assert.ok(configBackups(f).length >= 1)
+  assert.equal(configBackups(f).length, 0)
 })
 
 test('uninstaller refuses to delete non-WARP-Kit folders, foreign symlinks, and malformed configs', () => {
@@ -453,13 +506,51 @@ test('uninstaller refuses to delete non-WARP-Kit folders, foreign symlinks, and 
   assert.equal(existsSync(f.installDir), true)
 })
 
-test('uninstaller --remove-warp disconnects and removes cloudflare-mesh via apt', () => {
+test('uninstaller removes a dangling warpkit symlink left by a deleted plugin folder', () => {
+  symlinkSync(join(f.installDir, 'bin', 'warpkit.mjs'), join(f.binDir, 'warpkit'))
+  const res = runScript(UNINSTALL_SCRIPT, [])
+  assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`)
+  assert.equal(readdirSync(f.binDir).includes('warpkit'), false)
+  assert.match(res.stdout, /Removed .*warpkit/)
+})
+
+test('uninstaller --remove-warp purges cloudflare-mesh and removes repo/keyring/state', () => {
   seedRc()
+  mkdirSync(f.warpState, { recursive: true })
+  writeFileSync(join(f.warpState, 'warp.db'), 'warp\n')
+  mkdirSync(f.warpLogs, { recursive: true })
+  writeFileSync(join(f.warpLogs, 'warp.log'), 'log\n')
+  writeFileSync(f.warpSource, 'deb ...\n')
+  writeFileSync(f.warpKeyring, 'key\n')
   const res = runScript(UNINSTALL_SCRIPT, ['--remove-warp'])
   assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`)
   assert.match(readText(f.calls), /warp-cli disconnect/)
-  assert.match(readText(f.aptCalls), /remove -y cloudflare-mesh/)
-  assert.match(res.stdout, /Done! WARP Kit is uninstalled/)
+  assert.match(readText(f.calls), /systemctl disable --now warp-svc/)
+  assert.match(readText(f.aptCalls), /purge -y cloudflare-mesh/)
+  assert.equal(existsSync(f.warpState), false)
+  assert.equal(existsSync(f.warpLogs), false)
+  assert.equal(existsSync(f.warpSource), false)
+  assert.equal(existsSync(f.warpKeyring), false)
+  assert.match(res.stdout, /Done! WARP Kit is completely uninstalled/)
+})
+
+test('uninstaller removes WARP only when installer installed it, unless --keep-warp', () => {
+  copyFixture(f.installDir)
+  seedRc()
+  writeFileSync(join(f.installDir, '.warpkit-warp-installed'), 'owned\n')
+  const auto = runScript(UNINSTALL_SCRIPT, [])
+  assert.equal(auto.status, 0, `${auto.stdout}\n${auto.stderr}`)
+  assert.match(auto.stdout, /installed Cloudflare WARP on this machine/)
+  assert.match(readText(f.aptCalls), /purge -y cloudflare-mesh/)
+
+  // Recreate the marker/install and verify --keep-warp overrides auto-removal.
+  rmSync(f.aptCalls, { force: true })
+  copyFixture(f.installDir)
+  writeFileSync(join(f.installDir, '.warpkit-warp-installed'), 'owned\n')
+  const keep = runScript(UNINSTALL_SCRIPT, ['--keep-warp'])
+  assert.equal(keep.status, 0, `${keep.stdout}\n${keep.stderr}`)
+  assert.equal(existsSync(f.aptCalls), false)
+  assert.match(keep.stdout, /Cloudflare WARP itself was kept/)
 })
 
 test('Cloudflare WARP install script uses stubbed apt/curl/gpg commands and prints next steps', () => {

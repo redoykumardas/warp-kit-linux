@@ -11,7 +11,7 @@ config, or shell startup files.
 
 | Command | Purpose |
 | --- | --- |
-| `npm test` | Full suite: 93 tests across 10 files |
+| `npm test` | Full suite: 95 tests across 10 files |
 | `npm run check` | JS/CJS syntax, `bash -n`, package metadata, and ShellCheck when installed |
 | `npm run test:coverage` | Node's experimental test coverage report (Node 22+) |
 
@@ -35,7 +35,7 @@ npm test
 | OpenCode plugin V2 hooks/commands/tools/RPC and V1 server | `test/plugin.test.mjs` | Setup registration, prompt-pack injection/compaction, all `/warpkit-*` commands, tool permission gating, strict RPC boolean toggles, retry hook rotating in place, hidden retry delays and handoff to guardian, background resume with original task context, `session.step.failed` rescue, success cleanup, auto-reset off/on toggle, no app kill/close |
 | Experimental GUI contribution (`gui/init.js`) | `test/gui.test.mjs` | Command/titlebar registration, RPC sync of auto-reset with `output`/`data.output`/raw payload shapes, Set/set/update store adapters, immediate local toggle + server reconciliation, error swallowing, reset via session command POST with RPC fallback, locale keys, TUI command wiring |
 | Terminal CLI (`warpkit`) | `test/warpkit-cli.test.mjs` | Help/version/usage errors, status, on/off/toggle/auto, dry-run validation/redaction, apply/restore sudo guidance and delegation, quick reset, lock-held exit 3, restart confirmation, doctor, logs tail validation |
-| Quick installer, uninstaller, and Cloudflare WARP install script | `test/installer.test.mjs` | Full install with isolated HOME/XDG, config `plugin`/`plugins` migration and backups, auto-reset enabled, shell proxy/PATH blocks valid under `bash -n`, idempotent reinstall, changed `BIN_DIR` replacement, `.profile` creation when no rc exists, help/unknown option/non-Linux/unsafe-folder/malformed-config failures, verification failure exit, uninstall cleanup of both config keys, foreign symlink/folder safety, malformed config safety, `--remove-warp`, package install script command sequence |
+| Quick installer, uninstaller, and Cloudflare WARP install script | `test/installer.test.mjs` | Full install with isolated HOME/XDG, config `plugin`/`plugins` migration and `.warpkit-bak` backups, auto-reset enabled, shell proxy/PATH blocks valid under `bash -n`, idempotent reinstall, changed `BIN_DIR` replacement, `.profile` creation when no rc exists, help/unknown option/non-Linux/unsafe-folder/malformed-config failures, verification failure exit, complete uninstall cleanup of both config keys, config backups, state/snapshots, runtime files, temp logs, `/var/lib/warpkit`, shell blocks and exact shell-file restoration, empty created config/profile deletion, dangling symlink cleanup, foreign symlink/folder safety, malformed config safety, pre-existing WARP kept by default, auto-removal when installer installed WARP, `--keep-warp`, `--remove-warp` purge/repo/keyring/state cleanup, package install script command sequence |
 | Package exports, metadata, syntax, and npm tarball | `test/package.test.mjs` | Semver/name/engines, all `bin` targets executable with shebang, every export and `files` entry exists, tests excluded from tarball, all test files listed in `npm test`, `node --check` on every JS/CJS module and `bash -n` on every script, `npm pack --dry-run` required files/no tests/no workflows, extracted tarball CLI `version` smoke test |
 
 ## What is mocked vs. real
