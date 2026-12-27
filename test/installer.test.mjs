@@ -554,6 +554,55 @@ test('uninstaller removes WARP only when installer installed it, unless --keep-w
   assert.match(keep.stdout, /Cloudflare WARP itself was kept/)
 })
 
+test('installer marks WARP as installer-owned when it installs Cloudflare WARP', () => {
+  copyFixture(f.installDir)
+  mkdirSync(join(f.installDir, 'scripts'), { recursive: true })
+  cpSync(WARP_INSTALL_SCRIPT, join(f.installDir, 'scripts', 'install-cloudflare-warp-linux.sh'))
+  // Make WARP look absent, and have the fake apt install recreate the stubs.
+  const cliStub = join(f.root, 'warp-cli.stub')
+  const svcStub = join(f.root, 'warp-svc.stub')
+  cpSync(join(f.fakeBin, 'warp-cli'), cliStub)
+  cpSync(join(f.fakeBin, 'warp-svc'), svcStub)
+  rmSync(join(f.fakeBin, 'warp-cli'))
+  rmSync(join(f.fakeBin, 'warp-svc'))
+  writeFileSync(join(f.fakeBin, 'install'), '#!/usr/bin/env bash\nexit 0\n')
+  chmodSync(join(f.fakeBin, 'install'), 0o755)
+  for (const name of ['gpg', 'tee']) {
+    writeFileSync(join(f.fakeBin, name), '#!/usr/bin/env bash\ncat >/dev/null\nexit 0\n')
+    chmodSync(join(f.fakeBin, name), 0o755)
+  }
+  writeExec(join(f.fakeBin, 'apt-get'), [
+    "const fs = require('fs');",
+    "const path = require('path');",
+    'const args = process.argv.slice(2);',
+    "if (process.env.FAKE_APT_CALLS) fs.appendFileSync(process.env.FAKE_APT_CALLS, 'apt-get ' + args.join(' ') + '\\n');",
+    "if (args[0] === 'install' && args.includes('cloudflare-mesh')) {",
+    "  fs.copyFileSync(process.env.FAKE_WARP_CLI_STUB, path.join(process.env.FAKE_BIN, 'warp-cli'));",
+    "  fs.copyFileSync(process.env.FAKE_WARP_SVC_STUB, path.join(process.env.FAKE_BIN, 'warp-svc'));",
+    "  fs.chmodSync(path.join(process.env.FAKE_BIN, 'warp-cli'), 0o755);",
+    "  fs.chmodSync(path.join(process.env.FAKE_BIN, 'warp-svc'), 0o755);",
+    '}',
+    "process.stdout.write('apt stub ok\\n');",
+  ])
+  const res = runScript(INSTALL_SCRIPT, [], f, {
+    FAKE_BIN: f.fakeBin,
+    FAKE_WARP_CLI_STUB: cliStub,
+    FAKE_WARP_SVC_STUB: svcStub,
+  })
+  assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`)
+  assert.match(res.stdout, /Installing Cloudflare WARP/)
+  assert.match(readText(f.aptCalls), /apt-get install -y cloudflare-mesh/)
+  assert.equal(existsSync(join(f.installDir, '.warpkit-warp-installed')), true)
+
+  // Default uninstall now removes WARP automatically because the marker exists.
+  const uninstall = runScript(UNINSTALL_SCRIPT, [])
+  assert.equal(uninstall.status, 0, `${uninstall.stdout}\n${uninstall.stderr}`)
+  assert.match(uninstall.stdout, /installed Cloudflare WARP on this machine/)
+  assert.match(readText(f.aptCalls), /apt-get purge -y cloudflare-mesh/)
+  assert.equal(existsSync(f.installDir), false)
+  assert.equal(existsSync(join(f.xdgConfig, 'opencode', 'opencode.json')), false)
+})
+
 test('Cloudflare WARP install script uses stubbed apt/curl/gpg commands and prints next steps', () => {
   // Isolate all privileged/system commands behind fake executables. The
   // script's heredoc/write paths are redirected through the fake tee and
