@@ -162,7 +162,7 @@ if [ -f "$HOME/.config/opencode/opencode.json" ]; then
   cp "$HOME/.config/opencode/opencode.json" \
     "$HOME/.config/opencode/opencode.json.warpkit-bak.$(date +%Y%m%d%H%M%S)"
 else
-  printf '{\n  "$schema": "https://opencode.ai/config.json",\n  "plugin": ["%s"]\n}\n' \
+  printf '{\n  "plugin": ["%s"]\n}\n' \
     "$HOME/.local/share/warp-kit-linux" > "$HOME/.config/opencode/opencode.json"
 fi
 ```
@@ -196,8 +196,8 @@ if [ ! -f "$HOME/.bashrc" ] && [ ! -f "$HOME/.zshrc" ] && [ ! -f "$HOME/.profile
 fi
 for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile"; do
   [ -f "$rc" ] || continue
-  grep -qF '# >>> warp-kit proxy >>>' "$rc" && continue
-  cat >> "$rc" <<EOF
+  if ! grep -qF '# >>> warp-kit proxy >>>' "$rc"; then
+    cat >> "$rc" <<EOF
 
 # >>> warp-kit proxy >>>
 export HTTP_PROXY="\${HTTP_PROXY:-http://127.0.0.1:40000}"
@@ -214,6 +214,11 @@ opencode() {
   command opencode "\$@"
 }
 # <<< warp-kit proxy <<<
+EOF
+  fi
+  if ! grep -qF '# >>> warp-kit path >>>' "$rc"; then
+    cat >> "$rc" <<EOF
+
 # >>> warp-kit path >>>
 case ":\$PATH:" in
   *":$HOME/.local/bin:"*) ;;
@@ -221,6 +226,7 @@ case ":\$PATH:" in
 esac
 # <<< warp-kit path <<<
 EOF
+  fi
 done
 ```
 
@@ -416,13 +422,13 @@ curl -fsSL https://raw.githubusercontent.com/redoykumardas/warp-kit-linux/main/s
 2. **Remove WARP Kit from OpenCode config.** Edit
    `~/.config/opencode/opencode.json` and delete every entry pointing to
    `~/.local/share/warp-kit-linux` (or `warp-kit-linux`) from `plugin` and
-   `plugins`. If nothing else is left in the file, delete the file. Then remove
-   WARP Kit config backups:
+   `plugins`. If nothing else is left in the file (or only `$schema`), delete
+   the file. Then remove WARP Kit config backups:
 
    ```bash
    rm -f ~/.config/opencode/opencode.json.warpkit-bak.*
    grep -l -E 'warp-kit-linux|opencode-warp-kit' \
-     ~/.config/opencode/opencode.json.bak.* 2>/dev/null | xargs -r rm -f --
+     ~/.config/opencode/opencode.json.bak.* 2>/dev/null | xargs -r rm -f -- || true
    ```
 
 3. **Delete the plugin folder and terminal command symlink:**
@@ -450,6 +456,8 @@ curl -fsSL https://raw.githubusercontent.com/redoykumardas/warp-kit-linux/main/s
      sed -i '/^# >>> warp-kit proxy >>>$/,/^# <<< warp-kit proxy <<<$/d; /^# >>> warp-kit path >>>$/,/^# <<< warp-kit path <<<$/d' "$rc"
    done
    [ -f ~/.profile ] && ! grep -q '[^[:space:]]' ~/.profile && rm -f ~/.profile
+   rmdir ~/.config/opencode ~/.local/state/opencode ~/.local/bin \
+     ~/.local/share 2>/dev/null || true
    ```
 
 6. **Delete root-owned WARP Kit backups and reset logs:**

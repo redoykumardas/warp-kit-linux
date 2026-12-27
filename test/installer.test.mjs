@@ -558,6 +558,18 @@ test('installer marks WARP as installer-owned when it installs Cloudflare WARP',
   copyFixture(f.installDir)
   mkdirSync(join(f.installDir, 'scripts'), { recursive: true })
   cpSync(WARP_INSTALL_SCRIPT, join(f.installDir, 'scripts', 'install-cloudflare-warp-linux.sh'))
+  // Isolate PATH from any real warp-cli on the host, keeping only needed tools.
+  const minimalBin = join(f.root, 'minimal-bin')
+  mkdirSync(minimalBin, { recursive: true })
+  for (const name of [
+    'bash', 'env', 'git', 'grep', 'uname', 'mkdir', 'chmod', 'ln', 'touch',
+    'mktemp', 'awk', 'cat', 'rm', 'dirname', 'seq', 'sleep',
+  ]) {
+    const found = spawnSync('bash', ['-c', `command -v ${name}`], { encoding: 'utf8' })
+    assert.equal(found.status, 0, `host command missing: ${name}`)
+    symlinkSync(found.stdout.trim(), join(minimalBin, name))
+  }
+  const isolatedPath = `${f.fakeBin}:${NODE_DIR}:${minimalBin}`
   // Make WARP look absent, and have the fake apt install recreate the stubs.
   const cliStub = join(f.root, 'warp-cli.stub')
   const svcStub = join(f.root, 'warp-svc.stub')
@@ -585,6 +597,7 @@ test('installer marks WARP as installer-owned when it installs Cloudflare WARP',
     "process.stdout.write('apt stub ok\\n');",
   ])
   const res = runScript(INSTALL_SCRIPT, [], f, {
+    PATH: isolatedPath,
     FAKE_BIN: f.fakeBin,
     FAKE_WARP_CLI_STUB: cliStub,
     FAKE_WARP_SVC_STUB: svcStub,
@@ -595,7 +608,7 @@ test('installer marks WARP as installer-owned when it installs Cloudflare WARP',
   assert.equal(existsSync(join(f.installDir, '.warpkit-warp-installed')), true)
 
   // Default uninstall now removes WARP automatically because the marker exists.
-  const uninstall = runScript(UNINSTALL_SCRIPT, [])
+  const uninstall = runScript(UNINSTALL_SCRIPT, [], f, { PATH: isolatedPath })
   assert.equal(uninstall.status, 0, `${uninstall.stdout}\n${uninstall.stderr}`)
   assert.match(uninstall.stdout, /installed Cloudflare WARP on this machine/)
   assert.match(readText(f.aptCalls), /apt-get purge -y cloudflare-mesh/)
