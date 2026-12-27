@@ -31,7 +31,7 @@ const ENV_KEYS = [
   'TMPDIR', 'TMP', 'TEMP', 'DISPLAY', 'WAYLAND_DISPLAY',
   'WARP_KIT_STATE_DIR', 'WARPKIT_WARP_STATE_DIR', 'WARPKIT_SYSTEM_ROOT',
   'WARPKIT_FAST_TIMING', 'WARPKIT_GUARDIAN_INTERVAL_MS', 'WARPKIT_RECOVERY_DELAYS_MS',
-  'WARPKIT_NO_APP_KILL', 'WARPKIT_NO_LAUNCH',
+  'WARPKIT_LIMITED_COOLDOWN_MS', 'WARPKIT_NO_APP_KILL', 'WARPKIT_NO_LAUNCH',
   'FAKE_STATE_DIR', 'FAKE_CALLS', 'FAKE_CURL_CALLS', 'FAKE_OPENCODE_CALLS',
   'FAKE_SVC_STATE', 'FAKE_STATUS', 'FAKE_ALWAYS_LIMITED',
   'HTTPS_PROXY', 'HTTP_PROXY', 'WARP_KIT_PROXY', 'NO_PROXY', 'no_proxy',
@@ -192,6 +192,7 @@ function resetRescueState() {
   g.lastRotateOkAt = 0
   g.lastRotateAttemptAt = 0
   g.lastRotateFailAt = 0
+  g.lastRotateLimitedAt = 0
   if (g.resumedAt) g.resumedAt.clear()
   g.resumePassStarted = false
   g.keysLogged = false
@@ -577,6 +578,7 @@ test('retry hook rotates in place and flips a quota error to a short hidden retr
 test('retry hook hides exhaustion behind delayed retries, then hands off to background recovery and resumes with task context', async () => {
   await enableAutoReset()
   process.env.WARPKIT_RECOVERY_DELAYS_MS = '25,40'
+  process.env.WARPKIT_LIMITED_COOLDOWN_MS = '0'
   process.env.FAKE_ALWAYS_LIMITED = '1'
   const { helper } = await setupPlugin({
     sessions: {
@@ -747,4 +749,33 @@ test('in-place rotation failure never closes or kills OpenCode', async () => {
   // The OpenCode app-stack shutdown/launch helpers are never invoked.
   assert.equal(existsSync(envBase.FAKE_CALLS), true)
   assert.equal(spawnSync('true').status, 0)
+})
+
+test('every-route-limited rotation pauses further WARP rotations during cooldown', async () => {
+  await enableAutoReset()
+  process.env.FAKE_ALWAYS_LIMITED = '1'
+  process.env.WARPKIT_LIMITED_COOLDOWN_MS = '60000'
+  const { helper } = await setupPlugin({
+    sessions: { ses_cool: { id: 'ses_cool', outcome: 'failed', time: { busy: 1, idle: 2 } } },
+  })
+  const retry = helper.hooks.get('retry')
+  const quotaEvent = () => ({
+    sessionID: 'ses_cool',
+    error: { type: 'provider.free-limit', message: 'Free usage limit reached' },
+  })
+
+  const first = quotaEvent()
+  await retry(first)
+  assert.deepEqual(first.decision, { retry: true, delay: 30000 })
+  const callsAfterFirst = readText(envBase.FAKE_CALLS)
+  assert.match(callsAfterFirst, /tunnel rotate-keys/)
+
+  const second = quotaEvent()
+  await retry(second)
+  assert.deepEqual(second.decision, { retry: true, delay: 90000 })
+  assert.equal(readText(envBase.FAKE_CALLS), callsAfterFirst, 'cooldown must skip another WARP rotation')
+  assert.match(
+    readText(join(dirs.tmpLogs, 'warpkit-auto.log')),
+    /every route was limited recently; waiting before rotating again/,
+  )
 })

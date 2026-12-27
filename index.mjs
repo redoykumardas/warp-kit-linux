@@ -77,6 +77,7 @@ const G = (globalThis.__warpkitRescue ||= {
   lastRotateOkAt: 0,
   lastRotateAttemptAt: 0,
   lastRotateFailAt: 0,
+  lastRotateLimitedAt: 0,
   resumedAt: new Map(),
   resumePassStarted: false,
   keysLogged: false,
@@ -460,6 +461,11 @@ export default {
     // make the plugin think it already rotated while the limit is back.
     const ROTATE_OK_COOLDOWN_MS = 20000;
     const ROTATE_FAIL_COOLDOWN_MS = 30000;
+    const LIMITED_COOLDOWN_MS = 15 * 60 * 1000;
+    const limitedCooldownMs = () => {
+      const raw = Number(process.env.WARPKIT_LIMITED_COOLDOWN_MS);
+      return Number.isFinite(raw) && raw >= 0 ? raw : LIMITED_COOLDOWN_MS;
+    };
     // Delayed hidden retries while the session step is still retryable. The
     // guardian takes over with its own backoff once these run out.
     const FAIL_RETRY_DELAYS_MS = [30000, 90000, 180000];
@@ -469,6 +475,11 @@ export default {
 
     const ensureRotated = (source, opts = {}) =>
       G.flight.run('rotate', async () => {
+        const limitedCooldown = limitedCooldownMs();
+        if (G.lastRotateLimitedAt && Date.now() - G.lastRotateLimitedAt < limitedCooldown) {
+          autoLog(`${source}: every route was limited recently; waiting before rotating again`);
+          return { ok: false, skipped: true, limited: true, text: 'recent rotation found every route limited' };
+        }
         if (!opts.bypassCooldown && Date.now() - G.lastRotateOkAt < ROTATE_OK_COOLDOWN_MS) {
           return { ok: true, text: 'recent in-place rotation already verified free' };
         }
@@ -482,6 +493,7 @@ export default {
         if (r.ok) {
           G.lastRotateOkAt = Date.now();
           G.lastRotateFailAt = 0;
+          G.lastRotateLimitedAt = 0;
           autoLog(`${source}: in-place rotation verified free`);
         } else if (r.busy) {
           // Another reset holds the lock: not a route failure, so don't arm
@@ -489,7 +501,14 @@ export default {
           autoLog(`${source}: another WARP reset is running; keeping OpenCode open`);
         } else {
           G.lastRotateFailAt = Date.now();
-          autoLog(`${source}: in-place rotation did not clear the limit; keeping OpenCode open`);
+          if (r.limited) {
+            G.lastRotateLimitedAt = Date.now();
+            autoLog(
+              `${source}: in-place rotation found every route limited; pausing rotations for ${Math.round(limitedCooldown / 1000)}s`,
+            );
+          } else {
+            autoLog(`${source}: in-place rotation did not clear the limit; keeping OpenCode open`);
+          }
         }
         return r;
       });

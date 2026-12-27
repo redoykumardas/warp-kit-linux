@@ -350,6 +350,7 @@ test('Full apply re-registers identity and rolls back when a step fails', () => 
 test('rotateInPlace keeps OpenCode open, rotates keys, and verifies free usage', async () => {
   const result = await warp.rotateInPlace('KeysOnly', { timeoutMs: 30000 })
   assert.equal(result.ok, true, result.text)
+  assert.equal(result.limited, false)
   assert.match(result.text, /keeping OpenCode open \(NoClose\)/)
   assert.match(result.text, /exit changed: 203\.0\.113\.1 -> 203\.0\.113\.2/)
   assert.match(result.text, /free usage works again\./)
@@ -388,6 +389,7 @@ test('rotateInPlace reports failure, writes the reset marker, and remembers bad 
   process.env.FAKE_ALWAYS_LIMITED = '1'
   const result = await warp.rotateInPlace('KeysOnly', { timeoutMs: 30000 })
   assert.equal(result.ok, false)
+  assert.equal(result.limited, true)
   assert.match(result.text, /rotating the local proxy route \(attempt 1 of 3\)/)
   assert.match(result.text, /rotating the local proxy route \(attempt 3 of 3\)/)
   assert.match(result.text, /the limit was still counted after this route\./)
