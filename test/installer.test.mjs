@@ -510,7 +510,8 @@ test('uninstaller removes a dangling warpkit symlink left by a deleted plugin fo
   symlinkSync(join(f.installDir, 'bin', 'warpkit.mjs'), join(f.binDir, 'warpkit'))
   const res = runScript(UNINSTALL_SCRIPT, [])
   assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`)
-  assert.equal(readdirSync(f.binDir).includes('warpkit'), false)
+  assert.equal(existsSync(join(f.binDir, 'warpkit')), false)
+  assert.equal(existsSync(f.binDir), false)
   assert.match(res.stdout, /Removed .*warpkit/)
 })
 
