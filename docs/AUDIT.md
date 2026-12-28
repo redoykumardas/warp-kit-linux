@@ -135,7 +135,7 @@ then fixed:
 
 23. **Runtime dependency was not pinned** while `latest` was used. Pinned
     `@opencode/plugin` to `2.6.7`.
-24. **GUI metadata version mismatched package version**. Aligned to `1.3.1`.
+24. **GUI metadata version mismatched package version**. Aligned to the package version (`1.3.2`).
 25. **Experimental GUI RPC contract missed `runReset`** while `rpc.cjs` and the
     server registered it. Synced `WarpControl` and added a fallback call in the
     experimental GUI; regression test checks the method sets match.
@@ -203,7 +203,7 @@ synced).
 | `rpc.cjs`; legacy `gui-experimental.cjs` (**removed in remediation §12**) | Synced `runReset` RPC contract; version metadata aligned; supported GUI surface is now `gui/plugin.toml` + `gui/init.js`. |
 | `scripts/quick-install-linux.sh` | Preserves/merges existing `NO_PROXY`, fsync+atomic config update, existing hardening preserved. |
 | `scripts/uninstall-linux.sh` | Path-safety guards for destructive overrides, fsync+atomic config update, existing cleanup preserved. |
-| `package.json`, `gui/plugin.toml` | Dependency pinned (`@opencode/plugin` 2.6.7), version synchronized to 1.3.1, test script includes hardening suite. |
+| `package.json`, `gui/plugin.toml` | Dependency pinned (`@opencode/plugin` 2.6.7), version synchronized to 1.3.2, test script includes hardening suite. |
 | `test/hardening.test.mjs` (new) | Unit/integration coverage for fs-safe, state corruption/concurrency, fallback policy, provider error/`Retry-After` classification, provider-health persistence, store network/egress/warp config, read-only network audit/egress verification/redaction, recovery state, network intelligence, and `fallback`/`network`/`egress`/`provider` CLI. |
 | `test/*.test.mjs` | Regression tests for UNKNOWN rotation, guardian `warp=off`, refreshed snapshot merge, proxy readiness, missing probe restart guard, proxy validation, PID-reuse lock, CLI missing values, RPC contract sync, uninstaller path guards, NO_PROXY preservation. |
 | `README.md`, `docs/TESTING.md`, `docs/OPERATIONS.md`, `docs/AUDIT.md` | Accurate usage, limitations, CI facts, install/upgrade/uninstall/troubleshooting, testing matrix, audit report. |
@@ -768,7 +768,7 @@ No git tag or release was created by remediation.
 - `package.json` exports only `.`/`./rpc`/`./tui`; files include runtime
   modules/scripts/`gui/plugin.toml`/`gui/init.js`/locales/icons/`CHANGELOG.md`/
   docs and exclude tests/CI/removed files. Package and `gui/plugin.toml`
-  versions match (`1.3.1`), and `CHANGELOG.md` claims no automatic tag/release.
+  versions match (`1.3.2`), and `CHANGELOG.md` claims no automatic tag/release.
 - CI (`.github/workflows/test.yml`): tests Node 18/20/22; static/package job
   installs ShellCheck, runs `WARPKIT_REQUIRE_SHELLCHECK=1 npm run check`,
   enforces coverage thresholds, packs/extracts/tests the tarball, and uploads

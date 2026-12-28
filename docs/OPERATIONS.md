@@ -381,7 +381,7 @@ dispatching `.github/workflows/release.yml`:
 
 | Field | Value |
 | --- | --- |
-| Version / tag | _fill in (for example `1.3.1` / `v1.3.1`)_ |
+| Version / tag | _fill in (for example `1.3.2` / `v1.3.2`)_ |
 | Commit under test | _40-char commit_ |
 | Evidence location/date | _link/path and UTC date of checklist runs_ |
 | Real-host matrix | _Kali/Debian/Ubuntu versions, Node/OpenCode/WARP versions_ |

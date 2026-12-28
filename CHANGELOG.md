@@ -1,14 +1,18 @@
 # Changelog
 
 All notable changes to WARP Kit for OpenCode (Linux) are documented here.
-Versions follow the package version and matching immutable `v<version>` tags.
-No tag or release is created automatically by CI.
+Current versions follow the package version and matching immutable
+`v<version>` tags (historical tags `1.0.0`, `1.1.0`, and `1.3.0` predate that
+convention). No tag or release is created automatically by CI.
 
-## [1.3.1] — 2026-12-28
+## [1.3.2] — 2026-12-28
 
 Security and correctness remediation of the audit findings against the local
-audit tree `7b5588f`. This release requires the `1.3.1` tag to be created
-explicitly by a maintainer before the manual release workflow publishes it.
+audit tree `7b5588f`, plus the installer rerun fix. This release supersedes
+the unreleased `1.3.1` code that was previously on `main`; `1.3.1` was never
+tagged or published. Publishing `v1.3.2` requires the matching immutable tag
+to be created explicitly by a maintainer before the manual release workflow
+publishes it.
 
 ### Policy and recovery
 
