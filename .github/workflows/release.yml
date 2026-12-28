@@ -1,0 +1,132 @@
+name: Release (manual, existing tag only)
+
+# Manual dispatch only. This workflow deliberately never creates a git tag or
+# a GitHub release for an untagged commit: a maintainer must first create and
+# push the immutable v<version> tag, then dispatch this workflow with that tag
+# and the explicit confirmation input. Approval is also required through the
+# protected `release` environment (configure required reviewers in repository
+# settings). The release job verifies version/changelog consistency, reruns
+# checks, builds and attests the npm tarball provenance, and publishes the
+# release for the existing tag.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing immutable tag to publish (for example v1.3.1)
+        required: true
+        type: string
+      confirm:
+        description: Type "publish" to confirm this is an approved release
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-publish:
+    name: Verify and publish existing tag
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Validate explicit confirmation and tag format
+        env:
+          TAG: ${{ inputs.tag }}
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          if [ "$CONFIRM" != "publish" ]; then
+            echo "Release not confirmed: input confirm must be exactly 'publish'." >&2
+            exit 1
+          fi
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Tag must look like vMAJOR.MINOR.PATCH." >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Verify the existing immutable tag and release metadata
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          git fetch --quiet --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          test "$(git rev-parse -q --verify "refs/tags/$TAG")" = "$(git rev-parse HEAD)"
+          # Require an annotated tag object so tags cannot be silently moved by
+          # a lightweight tag update; the release must point at an existing tag.
+          test "$(git cat-file -t "refs/tags/$TAG")" = "tag"
+          git merge-base --is-ancestor HEAD origin/main
+          node --input-type=module <<'NODE'
+          import { readFileSync, existsSync } from 'node:fs'
+          const tag = process.env.TAG
+          const pkg = JSON.parse(readFileSync('package.json', 'utf8'))
+          const toml = readFileSync('gui/plugin.toml', 'utf8')
+          const version = toml.match(/^version\s*=\s*"([^"]+)"/m)?.[1]
+          const changelog = readFileSync('CHANGELOG.md', 'utf8')
+          if (tag !== `v${pkg.version}`) throw new Error(`tag ${tag} does not match package version ${pkg.version}`)
+          if (version !== pkg.version) throw new Error(`gui/plugin.toml version ${version} does not match package version ${pkg.version}`)
+          if (!changelog.includes(`## [${pkg.version}]`)) throw new Error(`CHANGELOG.md has no section for ${pkg.version}`)
+          if (!existsSync('gui/plugin.toml') || !existsSync('gui/init.js')) throw new Error('supported GUI files are missing')
+          if (existsSync('gui-experimental.cjs') || existsSync('lib/recovery-state.mjs')) throw new Error('removed legacy files are present')
+          console.log(`Release metadata OK for ${tag}`)
+          NODE
+
+      - name: Install ShellCheck
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y shellcheck
+
+      - name: Run repository checks and tests
+        env:
+          WARPKIT_REQUIRE_SHELLCHECK: '1'
+        run: |
+          set -euo pipefail
+          npm run check
+          npm test
+
+      - name: Build and inspect package
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          npm pack --ignore-scripts --pack-destination dist
+          tar -tzf dist/warp-kit-linux-*.tgz | grep -qx 'package/CHANGELOG.md'
+          tar -tzf dist/warp-kit-linux-*.tgz | grep -qx 'package/gui/plugin.toml'
+          tar -tzf dist/warp-kit-linux-*.tgz | grep -qx 'package/gui/init.js'
+          if tar -tzf dist/warp-kit-linux-*.tgz | grep -Eq 'package/(gui-experimental\.cjs|lib/recovery-state\.mjs|test/)'; then
+            echo "tarball contains removed legacy or test files" >&2
+            exit 1
+          fi
+          (cd dist && sha256sum warp-kit-linux-*.tgz > SHA256SUMS)
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/warp-kit-linux-*.tgz
+
+      - name: Publish GitHub release for the existing tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" dist/warp-kit-linux-*.tgz dist/SHA256SUMS \
+            --verify-tag \
+            --title "WARP Kit for OpenCode Linux $TAG" \
+            --generate-notes

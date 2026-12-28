@@ -82,16 +82,34 @@ test('snapshotEntriesFromSessions dedups trigger + children from both field shap
   assert.equal(child.savedAt, 1234)
 })
 
-test('mergeSnapshot preserves attempt counts of existing entries', () => {
-  const existing = [{ sessionID: 'ses_a', parentID: 'ses_r', attempts: 2, savedAt: 1 }]
+test('mergeSnapshot refreshes session fields while preserving attempt counts', () => {
+  const existing = [{
+    sessionID: 'ses_a',
+    parentID: 'ses_r',
+    title: 'old title',
+    task: 'old task',
+    attempts: 2,
+    savedAt: 1,
+  }]
   const incoming = [
-    { sessionID: 'ses_a', parentID: 'ses_r', attempts: 0, savedAt: 5 },
+    {
+      sessionID: 'ses_a',
+      parentID: 'ses_r',
+      title: 'new title',
+      task: 'fresh task',
+      attempts: 0,
+      savedAt: 5,
+    },
     { sessionID: 'ses_b', parentID: 'ses_r', attempts: 0, savedAt: 5 },
   ]
   const merged = rescue.mergeSnapshot(existing, incoming)
   assert.equal(merged.length, 2)
-  assert.equal(merged.find((e) => e.sessionID === 'ses_a').attempts, 2)
-  assert.equal(merged.find((e) => e.sessionID === 'ses_a').savedAt, 1)
+  const a = merged.find((e) => e.sessionID === 'ses_a')
+  assert.equal(a.attempts, 2, 'fresh snapshots must not reset the resume cap')
+  assert.equal(a.savedAt, 5, 'refreshed savedAt must replace the stale timestamp')
+  assert.equal(a.task, 'fresh task', 'new task context must be kept')
+  assert.equal(a.title, 'new title')
+  assert.equal(merged.find((e) => e.sessionID === 'ses_b').savedAt, 5)
 })
 
 test('snapshot save/load round-trips through a temp state dir', () => {

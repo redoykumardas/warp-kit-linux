@@ -1,7 +1,7 @@
 {
     "name": "warp-kit-linux",
     "version": "1.3.1",
-    "description": "WARP Kit for OpenCode on Linux — reset free AI model usage limits with Cloudflare WARP from OpenCode or the terminal (warpkit status/reset/on/off). One-command installer, automatic route rotation on \"Free usage limit reached\", no API keys. Kali, Debian, Ubuntu.",
+    "description": "WARP Kit for OpenCode on Linux \u2014 bounded, reversible Cloudflare WARP/proxy health checks and recovery from the plugin, GUI/TUI, RPC, or terminal CLI (warpkit status/reset/on/off). Respects provider quotas; no API keys. Kali, Debian, Ubuntu.",
     "license": "MIT",
     "author": "Redoy Kumar Das <redoykumar0@gmail.com>",
     "homepage": "https://github.com/redoykumardas/warp-kit-linux",
@@ -42,7 +42,6 @@
     "exports": {
         ".": "./index.mjs",
         "./tui": "./tui.tsx",
-        "./gui-experimental": "./gui/plugin.toml",
         "./rpc": "./rpc.cjs"
     },
     "files": [
@@ -56,17 +55,19 @@
         "bin",
         "lib",
         "scripts",
+        "CHANGELOG.md",
         "README.md",
         "LICENSE",
         "docs"
     ],
     "scripts": {
-        "test": "node --test test/guardian.test.mjs test/gui.test.mjs test/installer.test.mjs test/package.test.mjs test/plugin.test.mjs test/rescue.test.mjs test/store.test.mjs test/warp-linux.test.mjs test/warp.test.mjs test/warpkit-cli.test.mjs",
-        "test:coverage": "node --test --experimental-test-coverage --test-coverage-include=index.mjs --test-coverage-include=rpc.cjs --test-coverage-include='bin/*.mjs' --test-coverage-include='lib/*.mjs' test/*.test.mjs",
-        "check": "bash scripts/validate-repo.sh"
+        "test": "node --test test/guardian.test.mjs test/gui.test.mjs test/hardening.test.mjs test/installer.test.mjs test/package.test.mjs test/plugin.test.mjs test/rescue.test.mjs test/store.test.mjs test/warp-linux.test.mjs test/warp.test.mjs test/warpkit-cli.test.mjs",
+        "test:coverage": "node --test --experimental-test-coverage --test-coverage-lines=80 --test-coverage-branches=60 --test-coverage-functions=85 --test-coverage-include=index.mjs --test-coverage-include=rpc.cjs --test-coverage-include='bin/*.mjs' --test-coverage-include='lib/*.mjs' test/*.test.mjs",
+        "check": "bash scripts/validate-repo.sh",
+        "contract": "node scripts/check-host-contracts.mjs"
     },
     "dependencies": {
-        "@opencode/plugin": "latest"
+        "@opencode/plugin": "2.6.7"
     },
     "peerDependencies": {
         "@opentui/core": ">=0.8.0",

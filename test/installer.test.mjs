@@ -45,16 +45,18 @@ function copyFixture(dir, extra = '') {
   mkdirSync(dir, { recursive: true })
   cpSync(join(REPO_ROOT, 'lib'), join(dir, 'lib'), { recursive: true })
   cpSync(join(REPO_ROOT, 'bin'), join(dir, 'bin'), { recursive: true })
+  cpSync(join(REPO_ROOT, 'scripts'), join(dir, 'scripts'), { recursive: true })
   writeFileSync(join(dir, 'package.json'), JSON.stringify({
     name: 'warp-kit-linux',
     version: '0.0.0-fixture',
     type: 'module',
   }, null, 2) + '\n')
+  writeFileSync(join(dir, '.warpkit-installed'), 'fixture\n')
   if (extra) writeFileSync(join(dir, extra), 'fixture\n')
 }
 
-function makeFixture(opts = {}) {
-  const base = mkdtempSync(join(tmpdir(), 'warpkit-installer-'))
+function makeFixture(opts = {}, existingBase = null) {
+  const base = existingBase || mkdtempSync(join(tmpdir(), 'warpkit-installer-'))
   const home = opts.home || join(base, 'home')
   const dirs = {
     root: base,
@@ -67,6 +69,7 @@ function makeFixture(opts = {}) {
     installDir: opts.installDir || join(home, '.local', 'share', 'warp-kit-linux'),
     binDir: opts.binDir || join(home, '.local', 'bin'),
     tmp: join(base, 'tmp'),
+    helperRoot: join(base, 'helper-root'),
   }
   for (const d of Object.values(dirs)) mkdirSync(d, { recursive: true })
   const systemPaths = {
@@ -157,9 +160,15 @@ function makeFixture(opts = {}) {
     TMPDIR: dirs.tmp,
     TMP: dirs.tmp,
     TEMP: dirs.tmp,
+    WARPKIT_INSTALL_TEST_MODE: '1',
+    WARPKIT_UNINSTALL_TEST_MODE: '1',
+    WARPKIT_TEST_SANDBOX_ROOT: base,
+    WARPKIT_TEST_PINNED_COMMIT: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    WARPKIT_TEST_REPO_URL: 'https://example.invalid/never-cloned.git',
+    WARPKIT_TEST_HELPER_ROOT: dirs.helperRoot,
+    WARPKIT_HELPER_ROOT: dirs.helperRoot,
     WARPKIT_INSTALL_DIR: dirs.installDir,
     WARPKIT_BIN_DIR: dirs.binDir,
-    WARPKIT_REPO_URL: 'https://example.invalid/never-cloned.git',
     WARPKIT_SYSTEM_ROOT: systemPaths.systemRoot,
     WARPKIT_WARP_STATE_DIR: systemPaths.warpState,
     WARPKIT_WARP_LOG_DIR: systemPaths.warpLogs,
@@ -215,16 +224,13 @@ function assertBashSyntax(file) {
 beforeEach(() => {
   savedPath = process.env.PATH
   root = mkdtempSync(join(tmpdir(), 'warpkit-installer-test-'))
-  f = makeFixture()
-  f.root = root
+  f = makeFixture({}, root)
   env = f.env
 })
 
 afterEach(() => {
   process.env.PATH = savedPath
   rmSync(root, { recursive: true, force: true })
-  const base = f.root
-  if (base && base !== root) rmSync(base, { recursive: true, force: true })
 })
 
 test('quick installer installs CLI/config/state/shell blocks idempotently and handles BIN_DIR changes', () => {
@@ -282,6 +288,31 @@ test('quick installer installs CLI/config/state/shell blocks idempotently and ha
     assertBashSyntax(file)
   }
 
+  // Existing NO_PROXY entries are preserved, and the launch wrapper merges too.
+  const probeBinDir = join(f.root, 'shell-probe')
+  mkdirSync(probeBinDir, { recursive: true })
+  writeExec(join(probeBinDir, 'opencode'), [
+    "process.stdout.write([process.env.HTTPS_PROXY, process.env.NO_PROXY, process.env.no_proxy].join('|'));",
+  ])
+  const bashrcProbe = join(f.home, '.bashrc')
+  const sourced = spawnSync('bash', ['-c', `source ${JSON.stringify(bashrcProbe)}; printf '%s' "$NO_PROXY"`], {
+    encoding: 'utf8',
+    env: { ...f.env, NO_PROXY: 'corp.local,10.0.0.0/8', no_proxy: 'corp.local,10.0.0.0/8' },
+  })
+  assert.equal(sourced.status, 0, sourced.stderr)
+  assert.equal(sourced.stdout, 'corp.local,10.0.0.0/8,127.0.0.1,localhost,::1')
+  const wrapped = spawnSync('bash', ['-c', `source ${JSON.stringify(bashrcProbe)}; opencode`], {
+    encoding: 'utf8',
+    env: {
+      ...f.env,
+      PATH: `${probeBinDir}:${f.env.PATH}`,
+      NO_PROXY: 'corp.local',
+      no_proxy: 'corp.local',
+    },
+  })
+  assert.equal(wrapped.status, 0, wrapped.stderr)
+  assert.match(wrapped.stdout, /^http:\/\/127\.0\.0\.1:40000\|corp\.local,127\.0\.0\.1,localhost,::1\|corp\.local,127\.0\.0\.1,localhost,::1$/)
+
   // Running again keeps the same config and exactly one of each shell block.
   const rerun = runScript(INSTALL_SCRIPT, [])
   assert.equal(rerun.status, 0, `${rerun.stdout}\n${rerun.stderr}`)
@@ -308,17 +339,12 @@ test('quick installer installs CLI/config/state/shell blocks idempotently and ha
 
 test('quick installer creates .profile when no shell rc exists and preserves manual invariants', () => {
   copyFixture(f.installDir)
-  // Fresh HOME with no startup files, separate config dirs.
+  // Fresh HOME with no startup files; config/state dirs stay under the same
+  // test sandbox.
   const home = join(root, 'empty-home')
   mkdirSync(home, { recursive: true })
-  const fresh = makeFixture({ home, installDir: f.installDir })
-  // Keep the new home's startup files isolated from the primary fixture.
-  fresh.xdgConfig = f.xdgConfig
-  fresh.env.XDG_CONFIG_HOME = f.xdgConfig
-  fresh.env.XDG_STATE_HOME = f.xdgState
-  fresh.env.XDG_DATA_HOME = f.xdgData
-  fresh.env.XDG_CACHE_HOME = f.xdgCache
-  const res = runScript(INSTALL_SCRIPT, [], fresh)
+  const runEnv = { HOME: home }
+  const res = runScript(INSTALL_SCRIPT, [], f, runEnv)
   assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`)
   assert.match(res.stdout, /Created/)
   const profile = readText(join(home, '.profile'))
@@ -327,7 +353,7 @@ test('quick installer creates .profile when no shell rc exists and preserves man
   assertBashSyntax(join(home, '.profile'))
 
   // Uninstall must remove the created profile, empty config, and all state.
-  const uninstall = runScript(UNINSTALL_SCRIPT, [], fresh)
+  const uninstall = runScript(UNINSTALL_SCRIPT, [], f, runEnv)
   assert.equal(uninstall.status, 0, `${uninstall.stdout}\n${uninstall.stderr}`)
   assert.equal(existsSync(join(home, '.profile')), false)
   assert.equal(existsSync(f.installDir), false)
@@ -356,7 +382,7 @@ test('quick installer handles help, bad options, non-Linux, unsafe folders, and 
   writeFileSync(join(f.installDir, 'important.txt'), 'keep\n')
   const unsafe = runScript(INSTALL_SCRIPT, [])
   assert.equal(unsafe.status, 1)
-  assert.match(unsafe.stderr, /exists and is not a warp-kit checkout/)
+  assert.match(unsafe.stderr, /exists and is not a pinned warp-kit git checkout/)
   assert.equal(readText(join(f.installDir, 'important.txt')), 'keep\n')
 
   // A malformed opencode.json aborts with a clear error and is left untouched.
@@ -371,13 +397,17 @@ test('quick installer handles help, bad options, non-Linux, unsafe folders, and 
   assert.equal(configBackups(f).length, 0)
 })
 
-test('installer failure in WARP verification exits non-zero without showing a false success', () => {
+test('installer failure in WARP verification exits non-zero without showing a false success or enabling auto-reset', () => {
   copyFixture(f.installDir)
   seedRc()
   writeConfig(f, { plugin: [] })
+  // Keep the bounded wait loop fast without touching any real state.
+  writeExec(join(f.fakeBin, 'sleep'), ['process.exit(0);'])
   const res = runScript(INSTALL_SCRIPT, [], f, { FAKE_WARP_FAIL: '1' })
   assert.notEqual(res.status, 0, `${res.stdout}\n${res.stderr}`)
   assert.doesNotMatch(res.stdout, /Done! WARP Kit is installed/)
+  const stateFile = join(f.xdgConfig, 'opencode', 'warp-kit', 'state.json')
+  assert.equal(existsSync(stateFile), false, 'auto-reset must not be enabled before WARP verification succeeds')
 })
 
 test('uninstaller removes every WARP Kit artifact and restores shell files', () => {
@@ -495,7 +525,8 @@ test('uninstaller refuses to delete non-WARP-Kit folders, foreign symlinks, and 
   assert.deepEqual(JSON.parse(readText(configPath(f))).plugin, ['@other/plugin'])
   assert.equal(configBackups(f).length, 0)
 
-  // Malformed config aborts before deleting the install or rewriting config.
+  // Malformed config is left untouched, but safe non-config cleanup still
+  // runs and the failure is reported with a non-zero exit status.
   rmSync(join(f.installDir, 'notes.txt'), { force: true })
   copyFixture(f.installDir)
   writeConfig(f, '{not json')
@@ -503,7 +534,41 @@ test('uninstaller refuses to delete non-WARP-Kit folders, foreign symlinks, and 
   assert.equal(malformed.status, 1)
   assert.match(malformed.stderr, /cannot parse/)
   assert.equal(readText(configPath(f)), '{not json')
-  assert.equal(existsSync(f.installDir), true)
+  assert.equal(existsSync(f.installDir), false, 'safe plugin cleanup continues after config failure')
+})
+
+test('uninstaller refuses dangerous path overrides before removing anything', () => {
+  copyFixture(f.installDir)
+  seedRc()
+  writeConfig(f, { plugin: [f.installDir] })
+  const sentinel = join(f.xdgConfig, 'opencode', 'warp-kit', 'state.json')
+  mkdirSync(dirname(sentinel), { recursive: true })
+  writeFileSync(sentinel, '{"keep":true}\n')
+  const cases = [
+    [{ WARPKIT_SYSTEM_ROOT: '/' }, /refuses to target \//i],
+    [{ WARPKIT_SYSTEM_ROOT: '/var' }, /protected system path/i],
+    [{ WARPKIT_SYSTEM_ROOT: f.home }, /HOME or an ancestor of HOME/i],
+    [{ WARPKIT_INSTALL_DIR: f.home }, /HOME or an ancestor of HOME/i],
+    [{ WARP_KIT_STATE_DIR: '/' }, /overrides are not supported/i],
+    [{ WARP_KIT_STATE_DIR: dirname(f.xdgConfig) }, /overrides are not supported/i],
+    [{ WARPKIT_WARP_STATE_DIR: '/' }, /refuses to target \//i],
+    [{ WARPKIT_WARP_LOG_DIR: '/var/log' }, /protected system path/i],
+    [{ WARPKIT_BIN_DIR: f.home }, /HOME or an ancestor of HOME/i],
+    [{ WARPKIT_INSTALL_DIR: 'relative/path' }, /absolute path/i],
+    [{ WARPKIT_INSTALL_DIR: '/tmp/../etc' }, /\. or \.\. path components/i],
+    [{ WARPKIT_WARP_STATE_DIR: '/var/lib/../etc' }, /\. or \.\. path components/i],
+    [{ TMPDIR: '/tmp/../etc', TMP: '/tmp/../etc', TEMP: '/tmp/../etc' }, /\. or \.\. path components/i],
+    [{ TMPDIR: '/etc', TMP: '/etc', TEMP: '/etc' }, /unsafe path/i],
+    [{ TMPDIR: 'relative-tmp', TMP: 'relative-tmp', TEMP: 'relative-tmp' }, /TMPDIR\/TMP\/TEMP must be an absolute path/i],
+  ]
+  for (const [extra, expected] of cases) {
+    const res = runScript(UNINSTALL_SCRIPT, [], f, extra)
+    assert.equal(res.status, 2, `${JSON.stringify(extra)}: ${res.stdout}\n${res.stderr}`)
+    assert.match(res.stderr, expected)
+    assert.equal(existsSync(sentinel), true, 'state must survive refused uninstall')
+    assert.equal(existsSync(join(f.installDir, 'lib', 'warp.mjs')), true, 'install must survive refused uninstall')
+    assert.deepEqual(JSON.parse(readText(configPath(f))).plugin, [f.installDir])
+  }
 })
 
 test('uninstaller removes a dangling warpkit symlink left by a deleted plugin folder', () => {
@@ -554,6 +619,55 @@ test('uninstaller removes WARP only when installer installed it, unless --keep-w
   assert.match(keep.stdout, /Cloudflare WARP itself was kept/)
 })
 
+function installMockTools(fixture, opts = {}) {
+  const callsFile = opts.callsFile || join(fixture.root, 'warp-install-calls.log')
+  for (const name of ['install', 'gpg']) {
+    writeExec(join(fixture.fakeBin, name), [
+      "const fs = require('fs');",
+      "const path = require('path');",
+      'const args = process.argv.slice(2);',
+      "if (process.env.FAKE_INSTALL_CALLS) fs.appendFileSync(process.env.FAKE_INSTALL_CALLS, " + JSON.stringify(name + ' ') + " + args.join(' ') + '\\n');",
+      name === 'install' ? `
+      let isDir = false; let mode = null; const pos = [];
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i];
+        if (a === '-d') isDir = true;
+        else if (a === '-m') mode = args[++i];
+        else if (a === '-o' || a === '-g') i++;
+        else pos.push(a);
+      }
+      const systemPath = (p) => p.startsWith('/usr/') || p.startsWith('/etc/') || p.startsWith('/var/');
+      if (isDir) { for (const p of pos) { if (!systemPath(p)) fs.mkdirSync(p, { recursive: true }); } }
+      else if (pos.length >= 2) {
+        const src = pos[pos.length - 2]; const dst = pos[pos.length - 1];
+        if (!systemPath(dst)) {
+          fs.copyFileSync(src, dst);
+          if (mode) fs.chmodSync(dst, parseInt(mode, 8));
+        }
+      }` : `
+      const show = args.includes('--show-keys');
+      if (show) {
+        const fpr = process.env.FAKE_GPG_FPR || 'C068A2B5771775193CBE1F2F6E2DD2174FA1C3BA';
+        process.stdout.write('pub:u:255:1:1234:1::u:::scESC::::::\\n');
+        process.stdout.write('fpr:::::::::' + fpr + ':\\n');
+        process.stdout.write('uid:::::::::Cloudflare WARP:\\n');
+      } else if (args.includes('--dearmor')) {
+        const out = args[args.indexOf('--output') + 1];
+        if (out) fs.writeFileSync(out, 'FAKE-DEARMORED-KEY\\n');
+      }`,
+    ])
+  }
+  writeExec(join(fixture.fakeBin, 'curl'), [
+    "const fs = require('fs');",
+    'const args = process.argv.slice(2);',
+    "if (process.env.FAKE_INSTALL_CALLS) fs.appendFileSync(process.env.FAKE_INSTALL_CALLS, 'curl ' + args.join(' ') + '\\n');",
+    "const outIdx = args.indexOf('--output');",
+    "if (outIdx >= 0) { fs.writeFileSync(args[outIdx + 1], 'FAKE-GPG-KEY\\n'); }",
+    "else process.stdout.write('ip=203.0.113.10\\nwarp=on\\n');",
+  ])
+  return callsFile
+}
+
 test('installer marks WARP as installer-owned when it installs Cloudflare WARP', () => {
   copyFixture(f.installDir)
   mkdirSync(join(f.installDir, 'scripts'), { recursive: true })
@@ -563,26 +677,22 @@ test('installer marks WARP as installer-owned when it installs Cloudflare WARP',
   mkdirSync(minimalBin, { recursive: true })
   for (const name of [
     'bash', 'env', 'git', 'grep', 'uname', 'mkdir', 'chmod', 'ln', 'touch',
-    'mktemp', 'awk', 'cat', 'rm', 'dirname', 'seq', 'sleep',
+    'mktemp', 'awk', 'cat', 'rm', 'dirname', 'seq', 'sleep', 'id', 'realpath',
+    'stat', 'readlink', 'rmdir', 'sync', 'ls', 'mv', 'cp',
   ]) {
     const found = spawnSync('bash', ['-c', `command -v ${name}`], { encoding: 'utf8' })
     assert.equal(found.status, 0, `host command missing: ${name}`)
     symlinkSync(found.stdout.trim(), join(minimalBin, name))
   }
-  const isolatedPath = `${f.fakeBin}:${NODE_DIR}:${minimalBin}`
-  // Make WARP look absent, and have the fake apt install recreate the stubs.
+  symlinkSync(process.execPath, join(minimalBin, 'node'))
+  const isolatedPath = `${f.fakeBin}:${minimalBin}`
   const cliStub = join(f.root, 'warp-cli.stub')
   const svcStub = join(f.root, 'warp-svc.stub')
   cpSync(join(f.fakeBin, 'warp-cli'), cliStub)
   cpSync(join(f.fakeBin, 'warp-svc'), svcStub)
   rmSync(join(f.fakeBin, 'warp-cli'))
   rmSync(join(f.fakeBin, 'warp-svc'))
-  writeFileSync(join(f.fakeBin, 'install'), '#!/usr/bin/env bash\nexit 0\n')
-  chmodSync(join(f.fakeBin, 'install'), 0o755)
-  for (const name of ['gpg', 'tee']) {
-    writeFileSync(join(f.fakeBin, name), '#!/usr/bin/env bash\ncat >/dev/null\nexit 0\n')
-    chmodSync(join(f.fakeBin, name), 0o755)
-  }
+  installMockTools(f)
   writeExec(join(f.fakeBin, 'apt-get'), [
     "const fs = require('fs');",
     "const path = require('path');",
@@ -604,8 +714,13 @@ test('installer marks WARP as installer-owned when it installs Cloudflare WARP',
   })
   assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`)
   assert.match(res.stdout, /Installing Cloudflare WARP/)
+  assert.match(res.stdout, /Verified Cloudflare WARP key fingerprint/)
   assert.match(readText(f.aptCalls), /apt-get install -y cloudflare-mesh/)
   assert.equal(existsSync(join(f.installDir, '.warpkit-warp-installed')), true)
+  // The root-owned helper modules were installed as data files.
+  for (const module of ['warp-linux-cli.mjs', 'warp-linux-common.mjs', 'warp-linux-reset.mjs', 'warp-linux-usage.mjs', 'fs-safe.mjs', 'network-intelligence.mjs']) {
+    assert.equal(existsSync(join(f.helperRoot, 'lib', module)), true, `helper missing ${module}`)
+  }
 
   // Default uninstall now removes WARP automatically because the marker exists.
   const uninstall = runScript(UNINSTALL_SCRIPT, [], f, { PATH: isolatedPath })
@@ -613,27 +728,12 @@ test('installer marks WARP as installer-owned when it installs Cloudflare WARP',
   assert.match(uninstall.stdout, /installed Cloudflare WARP on this machine/)
   assert.match(readText(f.aptCalls), /apt-get purge -y cloudflare-mesh/)
   assert.equal(existsSync(f.installDir), false)
+  assert.equal(existsSync(f.helperRoot), false)
   assert.equal(existsSync(join(f.xdgConfig, 'opencode', 'opencode.json')), false)
 })
 
-test('Cloudflare WARP install script uses stubbed apt/curl/gpg commands and prints next steps', () => {
-  // Isolate all privileged/system commands behind fake executables. The
-  // script's heredoc/write paths are redirected through the fake tee and
-  // install stubs, so no real system state is changed.
-  for (const name of ['install', 'gpg', 'tee']) {
-    writeExec(join(f.fakeBin, name), [
-      "const fs = require('fs');",
-      "if (process.env.FAKE_INSTALL_CALLS) fs.appendFileSync(process.env.FAKE_INSTALL_CALLS, " + JSON.stringify(name + ' ') + " + process.argv.slice(2).join(' ') + '\\n');",
-      "if (" + JSON.stringify(name) + " === 'curl') process.stdout.write('FAKE KEY\\n');",
-      "process.stdout.write('');",
-    ])
-  }
-  // Fake curl already exists; create a version that logs and outputs a key.
-  writeExec(join(f.fakeBin, 'curl'), [
-    "const fs = require('fs');",
-    "if (process.env.FAKE_INSTALL_CALLS) fs.appendFileSync(process.env.FAKE_INSTALL_CALLS, 'curl ' + process.argv.slice(2).join(' ') + '\\n');",
-    "process.stdout.write('FAKE-GPG-KEY\\n');",
-  ])
+test('Cloudflare WARP install script verifies the pinned key fingerprint before installing', () => {
+  installMockTools(f)
   const callsFile = join(f.root, 'warp-install-calls.log')
   const res = runScript(WARP_INSTALL_SCRIPT, [], f, {
     FAKE_INSTALL_CALLS: callsFile,
@@ -641,11 +741,260 @@ test('Cloudflare WARP install script uses stubbed apt/curl/gpg commands and prin
   })
   assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`)
   assert.match(res.stdout, /Distro:/)
+  assert.match(res.stdout, /Verified Cloudflare WARP key fingerprint: C068A2B5771775193CBE1F2F6E2DD2174FA1C3BA/)
   assert.match(res.stdout, /Installed\. Verify with:/)
   const calls = readText(callsFile)
   assert.match(calls, /apt-get update/)
+  assert.match(calls, /apt-get install -y curl gnupg ca-certificates|apt-get install -y cloudflare-mesh/)
   assert.match(calls, /apt-get install -y cloudflare-mesh/)
-  assert.match(calls, /curl -fsSL https:\/\/pkg\.cloudflareclient\.com\/pubkey\.gpg/)
-  assert.match(calls, /gpg --yes --dearmor --output \/usr\/share\/keyrings\/cloudflare-warp-archive-keyring\.gpg/)
-  assert.match(calls, /tee \/etc\/apt\/sources\.list\.d\/cloudflare-client\.list/)
+  assert.match(calls, /curl .*--proto =https.*--output/)
+  assert.match(calls, /gpg .*--show-keys --with-colons/)
+  assert.match(calls, /gpg .*--dearmor --output/)
+  assert.match(calls, /install -d -m 0755 \/usr\/share\/keyrings/)
+  assert.match(calls, /install -m 0644 .* \/usr\/share\/keyrings\/cloudflare-warp-archive-keyring\.gpg/)
+  assert.match(calls, /install -m 0644 .* \/etc\/apt\/sources\.list\.d\/cloudflare-client\.list/)
+  // The downloaded key is never piped straight into a root gpg invocation.
+  assert.doesNotMatch(calls, /sudo gpg --yes --dearmor/)
+})
+
+test('Cloudflare WARP install script refuses a key with the wrong fingerprint', () => {
+  installMockTools(f)
+  const callsFile = join(f.root, 'warp-install-calls.log')
+  const res = runScript(WARP_INSTALL_SCRIPT, [], f, {
+    FAKE_INSTALL_CALLS: callsFile,
+    FAKE_APT_CALLS: callsFile,
+    FAKE_GPG_FPR: 'DEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEF',
+  })
+  assert.notEqual(res.status, 0)
+  assert.match(res.stderr, /fingerprint mismatch/)
+  assert.match(res.stderr, /C068A2B5771775193CBE1F2F6E2DD2174FA1C3BA/)
+  const calls = existsSync(callsFile) ? readText(callsFile) : ''
+  assert.doesNotMatch(calls, /install -m 0644 .*cloudflare-warp-archive-keyring/)
+  assert.doesNotMatch(calls, /apt-get install -y cloudflare-mesh/)
+})
+
+function git(cwd, args) {
+  const res = spawnSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'WARP Kit Test',
+      GIT_AUTHOR_EMAIL: 'test@example.invalid',
+      GIT_COMMITTER_NAME: 'WARP Kit Test',
+      GIT_COMMITTER_EMAIL: 'test@example.invalid',
+    },
+  })
+  assert.equal(res.status, 0, `git ${args.join(' ')} failed: ${res.stderr || res.stdout}`)
+  return res.stdout.trim()
+}
+
+test('public uninstaller rejects destructive overrides and test mode requires a sandbox root', () => {
+  copyFixture(f.installDir)
+  seedRc()
+  writeConfig(f, { plugin: [f.installDir] })
+  const marker = join(f.installDir, 'lib', 'warp.mjs')
+  const userDir = join(f.home, 'unrelated-user-dir')
+  mkdirSync(userDir, { recursive: true })
+  writeFileSync(join(userDir, 'keep.txt'), 'keep\n')
+  // Start from the clean public environment (no test path overrides at all),
+  // then inject one destructive override per case.
+  const publicEnv = { ...f.env, WARPKIT_UNINSTALL_TEST_MODE: '0' }
+  for (const key of [
+    'WARPKIT_INSTALL_DIR', 'WARPKIT_BIN_DIR', 'WARPKIT_SYSTEM_ROOT',
+    'WARPKIT_HELPER_ROOT', 'WARPKIT_WARP_STATE_DIR', 'WARPKIT_WARP_LOG_DIR',
+    'WARPKIT_WARP_SOURCE_LIST', 'WARPKIT_WARP_KEYRING',
+    'WARPKIT_TEST_HELPER_ROOT', 'WARPKIT_TEST_REPO_URL', 'WARPKIT_TEST_PINNED_COMMIT',
+  ]) {
+    delete publicEnv[key]
+  }
+
+  const overrideCases = [
+    [{ WARPKIT_INSTALL_DIR: userDir }, /refusing to use destructive override WARPKIT_INSTALL_DIR/],
+    [{ WARPKIT_BIN_DIR: userDir }, /refusing to use destructive override WARPKIT_BIN_DIR/],
+    [{ WARPKIT_SYSTEM_ROOT: join(root, 'nested', 'warpkit') }, /refusing to use destructive override WARPKIT_SYSTEM_ROOT/],
+    [{ WARPKIT_HELPER_ROOT: join(root, 'nested', 'helper') }, /refusing to use destructive override WARPKIT_HELPER_ROOT/],
+    [{ WARPKIT_WARP_STATE_DIR: userDir }, /refusing to use destructive override WARPKIT_WARP_STATE_DIR/],
+  ]
+  for (const [extra, expected] of overrideCases) {
+    const res = spawnSync('bash', [UNINSTALL_SCRIPT], {
+      encoding: 'utf8',
+      cwd: f.root,
+      env: { ...publicEnv, ...extra },
+    })
+    assert.equal(res.status, 2, `${JSON.stringify(extra)}\n${res.stdout}\n${res.stderr}`)
+    assert.match(res.stderr, expected)
+    assert.equal(readText(join(userDir, 'keep.txt')), 'keep\n')
+    assert.equal(existsSync(marker), true)
+    assert.equal(existsSync(join(f.binDir, 'warpkit')), false)
+  }
+
+  // Test mode refuses to run without an existing non-symlink sandbox root.
+  const noSandbox = runScript(UNINSTALL_SCRIPT, [], f, { WARPKIT_UNINSTALL_TEST_MODE: '1', WARPKIT_TEST_SANDBOX_ROOT: '' })
+  assert.equal(noSandbox.status, 2)
+  assert.match(noSandbox.stderr, /test mode requires WARPKIT_TEST_SANDBOX_ROOT/)
+  const missingSandbox = runScript(UNINSTALL_SCRIPT, [], f, {
+    WARPKIT_UNINSTALL_TEST_MODE: '1',
+    WARPKIT_TEST_SANDBOX_ROOT: join(root, 'missing-sandbox'),
+  })
+  assert.equal(missingSandbox.status, 2)
+  const linkSandbox = join(root, 'link-sandbox')
+  symlinkSync(root, linkSandbox)
+  const symlinkSandbox = runScript(UNINSTALL_SCRIPT, [], f, {
+    WARPKIT_UNINSTALL_TEST_MODE: '1',
+    WARPKIT_TEST_SANDBOX_ROOT: linkSandbox,
+  })
+  assert.equal(symlinkSandbox.status, 2)
+  assert.equal(existsSync(marker), true)
+})
+
+test('uninstaller preserves an unmarked empty .profile and removes only manifest-recorded backups', () => {
+  copyFixture(f.installDir)
+  seedRc()
+  writeConfig(f, { plugin: [] })
+  const install = runScript(INSTALL_SCRIPT, [])
+  assert.equal(install.status, 0, `${install.stdout}\n${install.stderr}`)
+  const backups = configBackups(f)
+  assert.equal(backups.length, 1)
+  const recordedBackup = join(dirname(configPath(f)), backups[0])
+  const unrelatedBackup = join(dirname(configPath(f)), 'opencode.json.warpkit-bak.20200101000000')
+  writeFileSync(unrelatedBackup, JSON.stringify({ theme: 'unrelated' }) + '\n')
+  const manifest = join(f.installDir, '.warpkit-config-backups')
+  assert.match(readText(manifest), /opencode\.json\.warpkit-bak\./)
+
+  // An unmarked empty profile is user state, not a WARP Kit artifact.
+  writeFileSync(join(f.home, '.profile'), '')
+  const uninstall = runScript(UNINSTALL_SCRIPT, [])
+  assert.equal(uninstall.status, 0, `${uninstall.stdout}\n${uninstall.stderr}`)
+  assert.equal(existsSync(recordedBackup), false, 'installer-recorded backup must be removed')
+  assert.equal(readText(unrelatedBackup), JSON.stringify({ theme: 'unrelated' }) + '\n')
+  assert.equal(existsSync(join(f.home, '.profile')), true, 'unmarked empty profile must be preserved')
+  assert.match(uninstall.stdout, /Preserved empty .*\.profile/)
+})
+
+test('installer refuses symlinked shell rc files and preserves them unchanged', () => {
+  copyFixture(f.installDir)
+  writeConfig(f, { plugin: [] })
+  const target = join(root, 'user-real-bashrc')
+  writeFileSync(target, '# user bashrc target\nexport KEEP=1\n')
+  symlinkSync(target, join(f.home, '.bashrc'))
+  const res = runScript(INSTALL_SCRIPT, [])
+  assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`)
+  assert.match(res.stderr, /\.bashrc is a symlink; leaving it unchanged/)
+  assert.equal(lstatSync(join(f.home, '.bashrc')).isSymbolicLink(), true)
+  assert.equal(readText(target), '# user bashrc target\nexport KEEP=1\n')
+  // No regular rc existed, so a new .profile is created for the desired coverage.
+  assert.match(readText(join(f.home, '.profile')), /# >>> warp-kit proxy >>>/)
+  assert.match(readText(join(f.home, '.profile')), /# >>> warp-kit path >>>/)
+})
+
+test('failed atomic shell rc rewrite aborts install and leaves the original rc intact', () => {
+  copyFixture(f.installDir)
+  seedRc(['.bashrc', '.zshrc', '.profile'])
+  writeConfig(f, { plugin: [] })
+  const original = readText(join(f.home, '.bashrc'))
+  const realMv = spawnSync('bash', ['-c', 'command -v mv'], { encoding: 'utf8' }).stdout.trim()
+  assert.ok(realMv, 'host mv must exist')
+  writeExec(join(f.fakeBin, 'mv'), [
+    "const { spawnSync } = require('child_process');",
+    'const args = process.argv.slice(2);',
+    "if (args.some((a) => a.includes('.warpkit-tmp.'))) {",
+    "  process.stderr.write('simulated mv failure\\n');",
+    '  process.exit(1);',
+    '}',
+    `const r = spawnSync(${JSON.stringify(realMv)}, args, { stdio: 'inherit', env: process.env });`,
+    "process.exit(typeof r.status === 'number' ? r.status : 1);",
+  ])
+  const res = runScript(INSTALL_SCRIPT, [])
+  assert.notEqual(res.status, 0, `${res.stdout}\n${res.stderr}`)
+  assert.match(res.stderr, /simulated mv failure/)
+  assert.equal(readText(join(f.home, '.bashrc')), original)
+  assert.deepEqual(readdirSync(f.home).filter((name) => name.includes('.warpkit-tmp.')), [])
+  assert.equal(existsSync(join(f.xdgConfig, 'opencode', 'warp-kit', 'state.json')), false)
+})
+
+test('installer validates the pin, refuses fetch failure, dirty trees, and mismatched remotes', () => {
+  const invalid = runScript(INSTALL_SCRIPT, [], f, { WARPKIT_TEST_PINNED_COMMIT: 'not-a-commit' })
+  assert.equal(invalid.status, 1)
+  assert.match(invalid.stderr, /Installer pin is invalid/)
+  assert.equal(existsSync(join(f.installDir, '.warpkit-installed')), false)
+
+  // Fresh directory + unreachable local repo: fetch failure must abort before
+  // marking the install or touching config/state.
+  rmSync(f.installDir, { recursive: true, force: true })
+  const fetchFail = runScript(INSTALL_SCRIPT, [], f, {
+    WARPKIT_TEST_REPO_URL: join(root, 'missing-repo.git'),
+    WARPKIT_TEST_PINNED_COMMIT: 'b'.repeat(40),
+  })
+  assert.equal(fetchFail.status, 1)
+  assert.match(fetchFail.stderr, /Could not fetch pinned commit/)
+  assert.equal(existsSync(join(f.installDir, '.warpkit-installed')), false)
+
+  // Dirty checkout with the expected remote is refused and preserved.
+  const dirtyDir = join(root, 'dirty-checkout', 'warp-kit-linux')
+  copyFixture(dirtyDir)
+  git(dirtyDir, ['init', '-q'])
+  git(dirtyDir, ['remote', 'add', 'origin', 'https://example.invalid/never-cloned.git'])
+  git(dirtyDir, ['add', '-A'])
+  git(dirtyDir, ['commit', '-q', '-m', 'fixture'])
+  writeFileSync(join(dirtyDir, 'lib', 'warp.mjs'), '// user local edit\n')
+  const dirty = runScript(INSTALL_SCRIPT, [], f, { WARPKIT_INSTALL_DIR: dirtyDir })
+  assert.equal(dirty.status, 1)
+  assert.match(dirty.stderr, /has local changes; refusing to overwrite/)
+  assert.equal(readText(join(dirtyDir, 'lib', 'warp.mjs')), '// user local edit\n')
+  assert.equal(existsSync(join(dirtyDir, '.warpkit-config-backups')), false)
+
+  // Clean checkout with a different remote is refused instead of retargeted.
+  const wrongDir = join(root, 'wrong-checkout', 'warp-kit-linux')
+  copyFixture(wrongDir)
+  git(wrongDir, ['init', '-q'])
+  git(wrongDir, ['remote', 'add', 'origin', 'https://example.invalid/other-project.git'])
+  git(wrongDir, ['add', '-A'])
+  git(wrongDir, ['commit', '-q', '-m', 'fixture'])
+  const wrong = runScript(INSTALL_SCRIPT, [], f, { WARPKIT_INSTALL_DIR: wrongDir })
+  assert.equal(wrong.status, 1)
+  assert.match(wrong.stderr, /unexpected git remote/)
+  assert.equal(readText(join(wrongDir, 'package.json')).includes('warp-kit-linux'), true)
+})
+
+test('installer clones and checks out a local pinned commit exactly', () => {
+  const source = join(root, 'source-repo')
+  copyFixture(source)
+  rmSync(join(source, '.warpkit-installed'), { force: true })
+  git(source, ['init', '-q'])
+  git(source, ['add', '-A'])
+  git(source, ['commit', '-q', '-m', 'pinned fixture'])
+  git(source, ['branch', '-M', 'main'])
+  const commit = git(source, ['rev-parse', 'HEAD'])
+
+  const res = runScript(INSTALL_SCRIPT, [], f, {
+    WARPKIT_TEST_REPO_URL: source,
+    WARPKIT_TEST_PINNED_COMMIT: commit,
+  })
+  assert.equal(res.status, 0, `${res.stdout}\n${res.stderr}`)
+  assert.equal(git(f.installDir, ['rev-parse', 'HEAD']), commit)
+  const symbolic = spawnSync('git', ['-C', f.installDir, 'symbolic-ref', '-q', 'HEAD'], { encoding: 'utf8' })
+  assert.notEqual(symbolic.status, 0, 'install must check out a detached pinned commit, not a mutable branch')
+  assert.equal(existsSync(join(f.installDir, '.warpkit-installed')), true)
+  for (const module of ['warp-linux-cli.mjs', 'warp-linux-common.mjs', 'warp-linux-reset.mjs', 'warp-linux-usage.mjs', 'fs-safe.mjs', 'network-intelligence.mjs']) {
+    assert.equal(existsSync(join(f.helperRoot, 'lib', module)), true, `helper missing ${module}`)
+  }
+  const config = JSON.parse(readText(configPath(f)))
+  assert.deepEqual(config.plugin, [f.installDir])
+})
+
+test('installer refuses a symlinked privileged helper destination before root install', () => {
+  copyFixture(f.installDir)
+  seedRc()
+  writeConfig(f, { plugin: [] })
+  const foreign = join(root, 'foreign-helper-target')
+  mkdirSync(foreign, { recursive: true })
+  writeFileSync(join(foreign, 'keep.txt'), 'keep\n')
+  symlinkSync(foreign, join(f.helperRoot, 'lib'))
+  const res = runScript(INSTALL_SCRIPT, [])
+  assert.equal(res.status, 1)
+  assert.match(res.stderr, /Privileged helper path must not be a symlink/)
+  assert.equal(readText(join(foreign, 'keep.txt')), 'keep\n')
+  assert.deepEqual(readdirSync(foreign), ['keep.txt'])
+  assert.equal(existsSync(join(f.helperRoot, 'lib', 'warp-linux-cli.mjs')), false)
 })

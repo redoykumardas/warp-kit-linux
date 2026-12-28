@@ -275,7 +275,7 @@ test('dry-run validates input, redacts proxy credentials, and changes nothing', 
   assert.equal(existsSync(baseEnv.FAKE_CALLS), false)
 })
 
-test('apply/restore explain sudo in non-TTY mode and delegate with redacted args', async () => {
+test('apply/restore reject unverified elevation and delegate secrets via stdin only', async () => {
   const manual = run([
     'apply',
     '--mode',
@@ -285,11 +285,7 @@ test('apply/restore explain sudo in non-TTY mode and delegate with redacted args
   ])
   assert.equal(manual.status, 2)
   assert.match(manual.stderr, /needs root privileges/)
-  assert.match(manual.stderr, /Run this in a terminal/)
-  assert.match(
-    manual.stderr,
-    /warp-linux-cli\.mjs apply --mode Full --proxy '?http:\/\/\[redacted\]@127\.0\.0\.1:40000'?/,
-  )
+  assert.match(manual.stderr, /root-owned helper installed by the WARP Kit installer/)
   assert.ok(!manual.stderr.includes('bob'))
   assert.ok(!manual.stderr.includes('pw@'))
   assert.equal(existsSync(join(dirs.warpRoot, 'backups')), false)
@@ -297,7 +293,7 @@ test('apply/restore explain sudo in non-TTY mode and delegate with redacted args
 
   const fullReset = run(['reset', '--full'])
   assert.equal(fullReset.status, 2)
-  assert.match(fullReset.stderr, /warp-linux-cli\.mjs apply --mode Full/)
+  assert.match(fullReset.stderr, /root-owned helper/)
   assert.equal(existsSync(join(dirs.warpRoot, 'backups')), false)
 
   const calls = []
@@ -320,19 +316,21 @@ test('apply/restore explain sudo in non-TTY mode and delegate with redacted args
   )
   assert.equal(code, 0)
   assert.equal(calls.length, 1)
-  assert.equal(calls[0].args.join(' '), 'apply --mode KeysOnly --proxy http://[redacted]@127.0.0.1:40000')
-  assert.ok(!calls[0].args.join(' ').includes('bob'))
+  assert.deepEqual(calls[0].args, ['apply', '--mode', 'KeysOnly', '--proxy-stdin'])
+  assert.equal(calls[0].args.join(' ').includes('bob'), false, 'proxy username must stay out of argv')
+  assert.equal(calls[0].args.join(' ').includes('pw@'), false, 'proxy password must stay out of argv')
+  assert.equal(calls[0].input, 'http://bob:pw@127.0.0.1:40000\n')
   assert.match(out, /elevated-ok/)
 
   out = ''
   err = ''
   code = await runCli(['restore'], opts())
   assert.equal(code, 0)
-  assert.equal(calls[1].args.join(' '), 'restore --id last')
+  assert.deepEqual(calls[1].args, ['restore', '--id', 'last'])
 
   code = await runCli(['restore', '--id', 'abc123'], opts())
   assert.equal(code, 0)
-  assert.equal(calls[2].args.join(' '), 'restore --id abc123')
+  assert.deepEqual(calls[2].args, ['restore', '--id', 'abc123'])
 
   code = await runCli(['restore', '../../etc'], opts())
   assert.equal(code, 2)
@@ -340,17 +338,21 @@ test('apply/restore explain sudo in non-TTY mode and delegate with redacted args
   assert.match(err, /invalid WARP restore id/)
 })
 
-test('reset performs the quick in-place rotation without needing root', () => {
+test('reset performs explicit route maintenance without needing root or probing provider quotas', () => {
   const result = run(['reset'])
   assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /explicit route maintenance only: no provider quota probe, no limited-route chasing/)
   assert.match(result.stdout, /keeping OpenCode open \(NoClose\)/)
-  assert.match(result.stdout, /exit changed: 203\.0\.113\.1 -> 203\.0\.113\.2/)
-  assert.match(result.stdout, /free usage works again\./)
+  assert.match(result.stdout, /route refreshed: exit changed 203\.0\.113\.1 -> 203\.0\.113\.2/)
+  assert.match(result.stdout, /route maintenance complete\./)
+  assert.doesNotMatch(result.stdout, /free usage works again/)
   const calls = readText(baseEnv.FAKE_CALLS)
   assert.match(calls, /^connect/m)
   assert.match(calls, /tunnel rotate-keys/)
   assert.match(calls, /^disconnect/m)
+  assert.equal(existsSync(baseEnv.FAKE_OPENCODE_CALLS), false, 'no provider usage probes')
   assert.equal(existsSync(join(dirs.xdgState, 'opencode', 'warpkit-reset.lock')), false)
+  assert.equal(existsSync(join(dirs.xdgState, 'opencode', 'warpkit-usage-reset')), false)
 })
 
 test('reset exits 3 and leaves a live lock alone when another reset is running', () => {
@@ -364,7 +366,7 @@ test('reset exits 3 and leaves a live lock alone when another reset is running',
 
   const result = run(['reset'])
   assert.equal(result.status, 3, result.stdout + result.stderr)
-  assert.match(result.stdout, /A WARP reset is already running; ignoring this request\./)
+  assert.match(result.stdout, /A WARP route maintenance operation is already running; ignoring this request\./)
   assert.ok(existsSync(lockFile), 'foreign lock must be left intact')
   assert.equal(existsSync(baseEnv.FAKE_CALLS), false)
 })
@@ -388,7 +390,7 @@ test('restart requires confirmation unless --yes is given', async () => {
     },
   })
   assert.equal(cancelled, 1)
-  assert.match(asked, /closes OpenCode/)
+  assert.match(asked, /closes only the OpenCode process/)
   assert.match(out, /Cancelled\./)
   assert.equal(existsSync(baseEnv.FAKE_CALLS), false)
 
@@ -397,11 +399,12 @@ test('restart requires confirmation unless --yes is given', async () => {
     WARPKIT_NO_LAUNCH: '1',
   })
   assert.equal(confirmed.status, 0, confirmed.stdout + confirmed.stderr)
-  assert.match(confirmed.stdout, /free usage works again\./)
-  assert.match(confirmed.stdout, /closing OpenCode for the fresh restart/)
-  assert.match(confirmed.stdout, /reopening OpenCode on the fresh route/)
-  assert.match(confirmed.stdout, /OpenCode relaunched \(launch skipped by WARPKIT_NO_LAUNCH\)\./)
+  assert.match(confirmed.stdout, /route maintenance complete\./)
+  assert.doesNotMatch(confirmed.stdout, /free usage works again/)
+  assert.match(confirmed.stdout, /closing only explicitly targeted OpenCode PID/)
+  assert.match(confirmed.stdout, /No explicit OpenCode PID supplied; leaving OpenCode running\./)
   assert.equal(existsSync(join(dirs.xdgState, 'opencode', 'warpkit-auth-reset')), false)
+  assert.equal(existsSync(join(dirs.xdgState, 'opencode', 'warpkit-usage-reset')), false)
 })
 
 test('doctor checks the installation and fails when WARP is disconnected', () => {
@@ -445,30 +448,33 @@ test('doctor checks the installation and fails when WARP is disconnected', () =>
   assert.match(missingConfig.stdout, /\[fail\] OpenCode plugin config: not found/)
 })
 
-test('logs prints recent tails and validates --lines', () => {
+test('logs prints recent tails from private log dirs and validates --lines', () => {
+  const logDir = join(dirs.xdgState, 'opencode', 'warpkit-logs')
+  mkdirSync(logDir, { recursive: true })
   writeFileSync(
-    join(dirs.tmpLogs, 'warpkit-auto.log'),
+    join(logDir, 'auto.log'),
     'auto one\nauto two\nauto three\n',
   )
   writeFileSync(
-    join(dirs.tmpLogs, 'warpkit-reset-20260101-010101.log'),
+    join(logDir, 'reset-20260101-010101.log'),
     'reset one\nreset two\n',
   )
 
   const result = run(['logs', '--lines', '2'])
   assert.equal(result.status, 0, result.stderr)
   assert.match(result.stdout, /WARP Kit logs/)
-  assert.match(result.stdout, /warpkit-auto\.log \(last 2 lines\)/)
+  assert.match(result.stdout, /auto\.log \(last 2 lines\)/)
   assert.match(result.stdout, /auto two\nauto three/)
-  assert.match(result.stdout, /warpkit-reset-20260101-010101\.log \(last 2 lines\)/)
+  assert.match(result.stdout, /reset-20260101-010101\.log \(last 2 lines\)/)
   assert.match(result.stdout, /reset one\nreset two/)
 
   const bad = run(['logs', '--lines', '0'])
   assert.equal(bad.status, 2)
   assert.match(bad.stderr, /--lines must be an integer between 1 and 500/)
 
-  const emptyDir = join(root, 'empty-tmp')
-  const empty = run(['logs'], { TMPDIR: emptyDir, TMP: emptyDir, TEMP: emptyDir })
+  const emptyState = join(root, 'empty-state')
+  mkdirSync(emptyState, { recursive: true })
+  const empty = run(['logs'], { XDG_STATE_HOME: emptyState })
   assert.equal(empty.status, 0, empty.stderr)
   assert.match(empty.stdout, /No WARP Kit logs found yet\./)
 })

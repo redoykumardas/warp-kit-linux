@@ -1,7 +1,7 @@
 {
-  "warpkit.warp": "WARP Kit reset",
-  "warpkit.warp.tooltip": "Close OpenCode, run WARP Kit reset, then reopen OpenCode",
-  "warpkit.autoreset.on": "WARP Kit auto-reset: ON",
-  "warpkit.autoreset.off": "WARP Kit auto-reset: OFF",
-  "warpkit.autoreset.tooltip": "When ON, WARP Kit resets automatically as soon as the free-usage limit hits"
+  "warpkit.warp": "WARP Kit route maintenance",
+  "warpkit.warp.tooltip": "Explicit in-place WARP route maintenance (OpenCode stays open; provider quotas are never changed)",
+  "warpkit.autoreset.on": "WARP Kit cooldown recovery: ON",
+  "warpkit.autoreset.off": "WARP Kit cooldown recovery: OFF",
+  "warpkit.autoreset.tooltip": "When ON, provider quota cooldowns are respected and sessions wait for the documented reset without rotating WARP"
 }

@@ -92,10 +92,12 @@ beforeEach(() => {
     "const fs = require('fs');",
     "const path = require('path');",
     'const args = process.argv.slice(2);',
-    "if (process.env.FAKE_CURL_CALLS) fs.appendFileSync(process.env.FAKE_CURL_CALLS, args.join(' ') + '\\n');",
+    "let stdin = ''; try { stdin = fs.readFileSync(0, 'utf8'); } catch (_) {}",
+    "if (process.env.FAKE_CURL_CALLS) fs.appendFileSync(process.env.FAKE_CURL_CALLS, JSON.stringify({ args, stdin }) + '\\n');",
     "let up = '1';",
     "try { up = fs.readFileSync(path.join(process.env.FAKE_STATE_DIR, 'proxy-up'), 'utf8').trim(); } catch (_) {}",
     "if (up === '0') { process.stderr.write('curl: (7) Failed to connect\\n'); process.exit(7); }",
+    "if (process.env.FAKE_WARP_OFF === '1') { process.stdout.write('ip=203.0.113.9\\nwarp=off\\n'); process.exit(0); }",
     "process.stdout.write('ip=203.0.113.9\\nwarp=on\\n');",
   ])
 
@@ -258,125 +260,6 @@ test('guardian start runs periodic health ticks and stop halts them', async () =
   assert.equal(checks, frozen, 'stop must clear the health timer')
 })
 
-test('guardian background recovery retries with backoff, coalesces waiting sessions, and resumes on success', async () => {
-  const calls = []
-  const recovered = []
-  const logs = []
-  let attempts = 0
-  const guardian = createGuardian({
-    env: {},
-    enabled: () => true,
-    isBusy: () => false,
-    recoveryDelaysMs: [10, 20, 40],
-    rotate: async (source) => {
-      calls.push(source)
-      attempts++
-      if (attempts < 3) return { ok: false, text: 'all routes limited' }
-      return { ok: true, text: 'free again' }
-    },
-    onRecovered: async (info) => recovered.push(info),
-    log: (line) => logs.push(line),
-  })
-
-  assert.equal(guardian.requestRecovery('ses_a', 'retry'), true)
-  assert.equal(guardian.requestRecovery('ses_b', 'event'), true, 'second session joins the same wait')
-  assert.equal(await waitFor(() => recovered.length === 1, 3000), true)
-  assert.equal(attempts, 3)
-  assert.deepEqual(calls, ['guardian:1', 'guardian:2', 'guardian:3'])
-  assert.deepEqual(recovered[0].sessionIDs.sort(), ['ses_a', 'ses_b'])
-  assert.equal(recovered[0].source, 'guardian:3')
-  assert.ok(logs.some((l) => /recovery succeeded; resuming 2 session/.test(l)))
-  assert.equal(guardian.status().pendingSessions.length, 0)
-  assert.equal(guardian.status().stats.recoveries, 1)
-  guardian.stop()
-})
-
-test('guardian recovery pauses after the configured attempts and stays open', async () => {
-  let attempts = 0
-  const logs = []
-  const guardian = createGuardian({
-    env: {},
-    enabled: () => true,
-    isBusy: () => false,
-    recoveryDelaysMs: [5, 5],
-    rotate: async () => {
-      attempts++
-      return { ok: false, text: 'all limited' }
-    },
-    log: (line) => logs.push(line),
-  })
-  guardian.requestRecovery('ses_x', 'test')
-  assert.equal(await waitFor(() => logs.some((l) => /recovery paused after 2 attempts/.test(l)), 3000), true)
-  assert.equal(attempts, 2)
-  await sleep(30)
-  assert.equal(attempts, 2, 'must not keep rotating after the cap')
-  assert.deepEqual(guardian.status().pendingSessions, [])
-  guardian.stop()
-})
-
-test('guardian busy lock contention does not burn recovery attempts', async () => {
-  let attempts = 0
-  const recovered = []
-  const logs = []
-  const guardian = createGuardian({
-    env: {},
-    enabled: () => true,
-    isBusy: () => false,
-    recoveryDelaysMs: [5, 5],
-    rotate: async () => {
-      attempts++
-      if (attempts === 1) return { ok: false, busy: true }
-      return { ok: true }
-    },
-    onRecovered: async (info) => recovered.push(info),
-    log: (line) => logs.push(line),
-  })
-  guardian.requestRecovery('ses_busy', 'test')
-  assert.equal(await waitFor(() => recovered.length === 1, 3000), true)
-  assert.equal(attempts, 2)
-  assert.ok(logs.some((l) => /another reset is running; waiting before retrying recovery/.test(l)))
-  assert.ok(logs.some((l) => /attempt 1\/2/.test(l)))
-  assert.deepEqual(recovered[0].sessionIDs, ['ses_busy'])
-  guardian.stop()
-})
-
-test('guardian clearPending, cancelAll, disabled state, and stop suppress unneeded rotations', async () => {
-  let rotations = 0
-  let enabled = true
-  const guardian = createGuardian({
-    env: {},
-    enabled: () => enabled,
-    isBusy: () => false,
-    recoveryDelaysMs: [40, 40],
-    rotate: async () => {
-      rotations++
-      return { ok: true }
-    },
-    log: () => {},
-  })
-
-  guardian.requestRecovery('ses_clear', 'test')
-  assert.equal(guardian.clearPending('ses_clear'), true)
-  await sleep(70)
-  assert.equal(rotations, 0, 'cleared session must not rotate')
-
-  guardian.requestRecovery('ses_cancel', 'test')
-  assert.equal(guardian.cancelAll('off'), true)
-  await sleep(70)
-  assert.equal(rotations, 0, 'cancelled recovery must not rotate')
-
-  enabled = false
-  assert.equal(guardian.requestRecovery('ses_off', 'test'), false)
-  await sleep(60)
-  assert.equal(rotations, 0)
-
-  enabled = true
-  guardian.requestRecovery('ses_stop', 'test')
-  guardian.stop()
-  await sleep(70)
-  assert.equal(rotations, 0, 'stopped guardian must not rotate')
-})
-
 test('checkWarpHealth reports a healthy local proxy and its exit IP', async () => {
   fakeState('status', 'Connected')
   fakeState('proxy-mode', '1')
@@ -392,7 +275,10 @@ test('checkWarpHealth reports a healthy local proxy and its exit IP', async () =
   assert.equal(res.issue, null)
 
   const curlCalls = readFileSync(env.FAKE_CURL_CALLS, 'utf8')
-  assert.match(curlCalls, /-x http:\/\/127\.0\.0\.1:40123/)
+  const call = JSON.parse(curlCalls.trim().split('\n').pop())
+  assert.match(call.stdin, /proxy = "http:\/\/127\.0\.0\.1:40123"/)
+  assert.equal(call.args.includes('-x'), false, 'proxy credentials/URL go through stdin config, not argv')
+  assert.equal(call.args.some((a) => a.includes('127.0.0.1:40123')), false)
 })
 
 test('checkWarpHealth reconnects a disconnected WARP route automatically', async () => {
@@ -457,11 +343,98 @@ test('checkWarpHealth supports tunnel mode without a proxy port', async () => {
   assert.equal(res.proxyPort, null)
   assert.equal(res.ip, '203.0.113.9')
   const curlCalls = readFileSync(env.FAKE_CURL_CALLS, 'utf8')
-  assert.doesNotMatch(curlCalls, /-x/)
+  const call = JSON.parse(curlCalls.trim().split('\n').pop())
+  assert.doesNotMatch(call.stdin, /proxy =/)
+  assert.equal(call.args.includes('-x'), false)
+})
+
+test('checkWarpHealth treats a trace with warp=off as unhealthy', async () => {
+  fakeState('status', 'Connected')
+  fakeState('proxy-mode', '0')
+  fakeState('proxy-up', '1')
+  env.FAKE_WARP_OFF = '1'
+  try {
+    const res = await checkWarpHealth({ env, reconnect: false })
+    assert.equal(res.ok, false)
+    assert.match(res.issue, /warp=off|WARP route did not answer/)
+    assert.match(res.issue, /reconnect deferred/)
+  } finally {
+    delete env.FAKE_WARP_OFF
+  }
 })
 
 test('checkWarpHealth reports missing warp-cli without throwing', async () => {
   const res = await checkWarpHealth({ env: { ...env, PATH: join(root, 'empty-bin') } })
   assert.equal(res.ok, false)
   assert.match(res.issue, /warp-cli not found/)
+})
+
+test('guardian cooldown recovery waits for the provider reset and resumes without rotating WARP', async () => {
+  let rotations = 0
+  const recovered = []
+  const logs = []
+  const guardian = createGuardian({
+    env: {},
+    enabled: () => true,
+    rotate: async () => {
+      rotations++
+      return { ok: true }
+    },
+    onRecovered: async (info) => recovered.push(info),
+    log: (line) => logs.push(line),
+  })
+
+  const until = Date.now() + 40
+  assert.equal(guardian.requestCooldownRecovery('ses_q', { until, source: 'retry' }), true)
+  assert.equal(guardian.requestCooldownRecovery('ses_r', { until, source: 'event' }), true)
+  assert.equal(guardian.requestCooldownRecovery('ses_bad', { until: 'not-a-time' }), false)
+  assert.deepEqual(guardian.status().pendingCooldownSessions.sort(), ['ses_q', 'ses_r'])
+
+  assert.equal(await waitFor(() => recovered.length === 1, 2000), true)
+  assert.equal(rotations, 0, 'provider cooldown must never rotate WARP')
+  assert.deepEqual([...recovered[0].sessionIDs].sort(), ['ses_q', 'ses_r'])
+  assert.equal(recovered[0].source, 'provider-cooldown')
+  assert.equal(guardian.status().stats.cooldownRecoveries, 1)
+  assert.deepEqual(guardian.status().pendingCooldownSessions, [])
+  assert.ok(logs.some((line) => /waiting .*provider cooldown before resuming .*no WARP rotation/.test(line)))
+  assert.ok(logs.some((line) => /provider cooldown ended; resuming 2 session\(s\) without rotating WARP/.test(line)))
+  guardian.stop()
+})
+
+test('guardian cooldown recovery respects clearPending, cancelAll, disabled state, and stop', async () => {
+  let recovered = 0
+  let rotations = 0
+  let enabled = true
+  const guardian = createGuardian({
+    env: {},
+    enabled: () => enabled,
+    rotate: async () => {
+      rotations++
+      return { ok: true }
+    },
+    onRecovered: async () => { recovered++ },
+    log: () => {},
+  })
+
+  guardian.requestCooldownRecovery('ses_clear', { until: Date.now() + 40 })
+  assert.equal(guardian.clearPending('ses_clear'), true)
+  await sleep(70)
+  assert.equal(recovered, 0, 'cleared cooldown session must not resume')
+
+  guardian.requestCooldownRecovery('ses_cancel', { until: Date.now() + 40 })
+  assert.equal(guardian.cancelAll('off'), true)
+  await sleep(70)
+  assert.equal(recovered, 0, 'cancelled cooldown session must not resume')
+
+  enabled = false
+  assert.equal(guardian.requestCooldownRecovery('ses_off', { until: Date.now() }), false)
+  await sleep(40)
+  assert.equal(recovered, 0)
+
+  enabled = true
+  guardian.requestCooldownRecovery('ses_stop', { until: Date.now() + 40 })
+  guardian.stop()
+  await sleep(70)
+  assert.equal(recovered, 0, 'stopped guardian must not resume')
+  assert.equal(rotations, 0)
 })

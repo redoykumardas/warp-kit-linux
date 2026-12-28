@@ -25,15 +25,56 @@ jobs:
       - name: Run unit tests
         run: npm test
 
-  scripts:
-    name: Shell scripts
+  check:
+    name: Static checks, coverage, package smoke
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Bash syntax check
-        run: bash -n scripts/*.sh
-      - name: ShellCheck
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install ShellCheck
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y shellcheck
-          shellcheck scripts/*.sh
+          shellcheck --version
+      - name: Repository checks (ShellCheck required)
+        env:
+          WARPKIT_REQUIRE_SHELLCHECK: '1'
+        run: npm run check
+      - name: Coverage with thresholds
+        run: |
+          set -o pipefail
+          npm run test:coverage | tee coverage.txt
+      - name: Package tarball smoke
+        run: |
+          set -euo pipefail
+          dest="$RUNNER_TEMP/warpkit-pack"
+          mkdir -p "$dest"
+          npm pack --ignore-scripts --pack-destination "$dest"
+          tar -xzf "$dest"/warp-kit-linux-*.tgz -C "$dest"
+          test -f "$dest/package/CHANGELOG.md"
+          test -f "$dest/package/gui/plugin.toml"
+          test -f "$dest/package/gui/init.js"
+          test ! -e "$dest/package/gui-experimental.cjs"
+          test ! -e "$dest/package/lib/recovery-state.mjs"
+          node "$dest/package/bin/warpkit.mjs" version
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage.txt
+          if-no-files-found: error
+
+  contract:
+    name: Host dependency contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install pinned host dependency
+        run: npm install --no-package-lock --ignore-scripts --no-audit --no-fund
+      - name: Verify @opencode/plugin contract
+        run: npm run contract

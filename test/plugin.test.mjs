@@ -31,7 +31,8 @@ const ENV_KEYS = [
   'TMPDIR', 'TMP', 'TEMP', 'DISPLAY', 'WAYLAND_DISPLAY',
   'WARP_KIT_STATE_DIR', 'WARPKIT_WARP_STATE_DIR', 'WARPKIT_SYSTEM_ROOT',
   'WARPKIT_FAST_TIMING', 'WARPKIT_GUARDIAN_INTERVAL_MS', 'WARPKIT_RECOVERY_DELAYS_MS',
-  'WARPKIT_LIMITED_COOLDOWN_MS', 'WARPKIT_NO_APP_KILL', 'WARPKIT_NO_LAUNCH',
+  'WARPKIT_LIMITED_COOLDOWN_MS', 'WARPKIT_QUOTA_COOLDOWN_MS',
+  'WARPKIT_PROVIDER_MAX_RETRY_DELAY_MS', 'WARPKIT_NO_APP_KILL', 'WARPKIT_NO_LAUNCH',
   'FAKE_STATE_DIR', 'FAKE_CALLS', 'FAKE_CURL_CALLS', 'FAKE_OPENCODE_CALLS',
   'FAKE_SVC_STATE', 'FAKE_STATUS', 'FAKE_ALWAYS_LIMITED',
   'HTTPS_PROXY', 'HTTP_PROXY', 'WARP_KIT_PROXY', 'NO_PROXY', 'no_proxy',
@@ -51,6 +52,24 @@ function writeExec(file, lines) {
 
 function readText(file) {
   return readFileSync(file, 'utf8')
+}
+
+function autoLogPath() {
+  return join(dirs.xdgState, 'opencode', 'warpkit-logs', 'auto.log')
+}
+
+function readAutoLog() {
+  return readText(autoLogPath())
+}
+
+function warpCalls() {
+  return existsSync(envBase.FAKE_CALLS) ? readText(envBase.FAKE_CALLS) : ''
+}
+
+// The guardian health tick may legitimately run `warp-cli status`; quota tests
+// must specifically prove no route rotation (`tunnel rotate-keys`) happened.
+function assertNoRotation(message) {
+  assert.doesNotMatch(warpCalls(), /^tunnel rotate-keys$/m, message)
 }
 
 function makeEventBus() {
@@ -387,7 +406,7 @@ test('plugin setup registers hooks, commands, tool, RPC, and injects/edits promp
   for (const name of ['context', 'compaction', 'retry']) {
     assert.equal(typeof helper.hooks.get(name), 'function', `missing ${name} hook`)
   }
-  for (const name of ['warpkit-list', 'warpkit-warp-status', 'warpkit-warp-restart', 'warpkit-autoreset']) {
+  for (const name of ['warpkit-list', 'warpkit-warp-status', 'warpkit-warp-restart', 'warpkit-warp-maintain', 'warpkit-autoreset']) {
     assert.ok(helper.commands.has(name), `missing command ${name}`)
   }
   assert.ok(helper.tools.has('warpkit_reset'))
@@ -412,8 +431,8 @@ test('plugin setup registers hooks, commands, tool, RPC, and injects/edits promp
   assert.match(await runCommand('warpkit-status', 'warpkit-status'), /Auto-apply: off/)
   assert.match(await runCommand('warpkit-auto', 'warpkit-auto'), /Auto-apply is currently off/)
   assert.match(await runCommand('warpkit-auto', 'warpkit-auto on'), /Auto-apply is now on/)
-  assert.match(await runCommand('warpkit-autoreset', 'warpkit-autoreset off'), /Auto-reset on limit is now off/)
-  assert.match(await runCommand('warpkit-autoreset', 'warpkit-autoreset on'), /Auto-reset on limit is now on/)
+  assert.match(await runCommand('warpkit-autoreset', 'warpkit-autoreset off'), /Provider-cooldown recovery is now off/)
+  assert.match(await runCommand('warpkit-autoreset', 'warpkit-autoreset on'), /Provider-cooldown recovery is now on/)
   assert.match(await runCommand('warpkit-reset', 'warpkit-reset'), /Restored 4 seed packs/)
   assert.match(await runCommand('warpkit-warp-status', 'warpkit-warp-status'), /Status update: Connected/)
   assert.match(await runCommand('warpkit-warp-dry', 'warpkit-warp-dry KeysOnly'), /Mode: KeysOnly/)
@@ -481,24 +500,13 @@ test('plugin setup registers hooks, commands, tool, RPC, and injects/edits promp
   })
   assert.equal(aborted.content, 'warpkit: cancelled')
 
-  // runReset RPC starts an in-place rotation without closing OpenCode.
-  assert.deepEqual(await helper.rpcHandlers.runReset({}), { started: true })
-  assert.equal(
-    await waitFor(
-      () => /tunnel rotate-keys/.test(existsSync(envBase.FAKE_CALLS) ? readText(envBase.FAKE_CALLS) : ''),
-      30000,
-    ),
-    true,
-  )
-  const autoLogFile = join(dirs.tmpLogs, 'warpkit-auto.log')
-  assert.equal(
-    await waitFor(
-      () => existsSync(autoLogFile) && /child: done code=\d+/.test(readText(autoLogFile)),
-      30000,
-    ),
-    true,
-    'in-place rotation child should finish before teardown',
-  )
+  // runReset RPC performs explicit in-place maintenance without closing OpenCode.
+  const resetRes = await helper.rpcHandlers.runReset({})
+  assert.equal(resetRes.ok, true, resetRes.message)
+  assert.equal(resetRes.outcome, 'MAINTAINED')
+  assert.equal(resetRes.busy, false)
+  assert.match(resetRes.message, /route maintenance complete/)
+  assert.match(readText(envBase.FAKE_CALLS), /tunnel rotate-keys/)
 
   const activeGuardian = globalThis.__warpkitRescue.guardian
   assert.equal(typeof activeGuardian.status, 'function')
@@ -550,7 +558,7 @@ test('plugin V1 server exposes commands, prompt-pack transform, and synthetic co
   assert.equal(promptCalls.length, 1)
 })
 
-test('retry hook rotates in place and flips a quota error to a short hidden retry', async () => {
+test('retry hook records provider quota cooldown and never rotates WARP', async () => {
   await enableAutoReset()
   const { helper } = await setupPlugin({
     sessions: {
@@ -559,27 +567,52 @@ test('retry hook rotates in place and flips a quota error to a short hidden retr
   })
   const retry = helper.hooks.get('retry')
 
-  const nonQuota = { sessionID: 'ses_retry_ok', error: { type: 'provider.other', message: 'network down' } }
+  const nonQuota = {
+    sessionID: 'ses_retry_ok',
+    error: { type: 'provider.auth', message: 'invalid api key' },
+  }
   await retry(nonQuota)
   assert.equal(nonQuota.decision, undefined)
-  assert.equal(existsSync(envBase.FAKE_CALLS), false, 'non-quota errors must not trigger WARP rotation')
+  assertNoRotation('non-quota errors must not trigger WARP rotation')
 
+  const before = Date.now()
   const event = {
     sessionID: 'ses_retry_ok',
-    error: { type: 'provider.free-limit', message: 'Free usage limit reached' },
+    error: {
+      type: 'provider.free-limit',
+      message: 'Free usage limit reached',
+      status: 429,
+      providerID: 'opencode',
+      modelID: 'deepseek-v4.1-flash-free',
+      headers: { 'retry-after': '2' },
+    },
   }
   await retry(event)
-  assert.deepEqual(event.decision, { retry: true, delay: 2000 })
-  assert.match(readText(envBase.FAKE_CALLS), /tunnel rotate-keys/)
-  const log = readText(join(dirs.tmpLogs, 'warpkit-auto.log'))
-  assert.match(log, /retry:provider\.free-limit: decision flipped to retry for ses_retry_ok/)
+  const after = Date.now()
+
+  // Hidden retry is delayed by the provider's Retry-After (2s + 1s buffer),
+  // not by rotating a network route.
+  assert.equal(event.decision && event.decision.retry, true)
+  assert.ok(event.decision.delay >= 2900 && event.decision.delay <= 3500, `unexpected delay ${event.decision.delay}`)
+  assertNoRotation('quota errors must never run warp-cli rotation')
+
+  const health = await import('../lib/provider-health.mjs')
+  const active = health.listProviderCooldowns(Date.now(), { includeExpired: true })
+  assert.equal(active.length, 1)
+  assert.equal(active[0].key, 'opencode:deepseek-v4.1-flash-free')
+  assert.equal(active[0].kind, 'quota')
+  assert.equal(active[0].source, 'retry-after')
+  assert.equal(active[0].retryAfterRaw, '2')
+  assert.equal(active[0].retryAfterMs, 2000)
+  assert.ok(active[0].until >= before + 1800 && active[0].until <= after + 2200)
+
+  const log = readAutoLog()
+  assert.match(log, /LIMITED until .*opencode:deepseek-v4\.1-flash-free; provider quota is not a WARP failure, no route rotation/)
+  assert.match(log, /decision flipped to retry 1\/3/)
 })
 
-test('retry hook hides exhaustion behind delayed retries, then hands off to background recovery and resumes with task context', async () => {
+test('retry hook bounds hidden retries, then hands off to guardian cooldown resume with task context', async () => {
   await enableAutoReset()
-  process.env.WARPKIT_RECOVERY_DELAYS_MS = '25,40'
-  process.env.WARPKIT_LIMITED_COOLDOWN_MS = '0'
-  process.env.FAKE_ALWAYS_LIMITED = '1'
   const { helper } = await setupPlugin({
     sessions: {
       ses_bg: {
@@ -600,23 +633,25 @@ test('retry hook hides exhaustion behind delayed retries, then hands off to back
   const retry = helper.hooks.get('retry')
   const quotaEvent = () => ({
     sessionID: 'ses_bg',
-    error: { type: 'provider.free-limit', message: 'Free usage limit reached' },
+    error: {
+      type: 'provider.free-limit',
+      message: 'Free usage limit reached',
+      status: 429,
+      providerID: 'opencode',
+      modelID: 'deepseek-v4.1-flash-free',
+      retryAfterMs: 30,
+    },
   })
 
-  const first = quotaEvent()
-  await retry(first)
-  assert.deepEqual(first.decision, { retry: true, delay: 30000 })
-
-  const second = quotaEvent()
-  await retry(second)
-  assert.deepEqual(second.decision, { retry: true, delay: 90000 })
-
-  const third = quotaEvent()
-  await retry(third)
-  assert.deepEqual(third.decision, { retry: true, delay: 180000 })
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const event = quotaEvent()
+    await retry(event)
+    assert.equal(event.decision && event.decision.retry, true, `attempt ${attempt} should retry`)
+    assert.ok(event.decision.delay >= 900 && event.decision.delay <= 2000, `delay ${event.decision.delay}`)
+  }
 
   // The fourth failure exceeds the hidden retry cap: no retry decision is
-  // manufactured, and the session is queued for background recovery.
+  // manufactured, and the session waits for the provider cooldown reset.
   const fourth = quotaEvent()
   await retry(fourth)
   assert.equal(fourth.decision, undefined)
@@ -624,26 +659,29 @@ test('retry hook hides exhaustion behind delayed retries, then hands off to back
     type: 'session.execution.succeeded',
     data: { sessionID: 'unrelated' },
   })
-  // Let a free route appear before the guardian's 25ms timer fires.
-  process.env.FAKE_ALWAYS_LIMITED = '0'
 
   assert.equal(
-    await waitFor(() => helper.syntheticCalls.some((call) => call.sessionID === 'ses_bg'), 30000),
+    await waitFor(() => helper.syntheticCalls.some((call) => call.sessionID === 'ses_bg'), 5000),
     true,
   )
   const resumed = helper.syntheticCalls.find((call) => call.sessionID === 'ses_bg')
   assert.match(resumed.text, /finish background recovery test/)
-  assert.match(readText(join(dirs.tmpLogs, 'warpkit-auto.log')), /hidden retry cap reached/)
-  assert.match(readText(join(dirs.tmpLogs, 'warpkit-auto.log')), /background recovery succeeded/)
+  const log = readAutoLog()
+  assert.match(log, /hidden retry cap reached/)
+  assert.match(log, /provider cooldown ended; resuming 1 session\(s\) without rotating WARP/)
+  assert.match(log, /resumed ses_bg in place/)
+  assertNoRotation('quota cooldown resume must not rotate WARP')
 
-  // A quota event with no session id is handled safely (an in-place rotation
-  // can still flip the retry even though there is no session to remember).
-  const noSession = { error: { type: 'provider.free-limit', message: 'limit' } }
+  // A quota event with no session id is handled safely and records cooldown only.
+  const noSession = {
+    error: { type: 'provider.free-limit', message: 'limit', retryAfterMs: 20 },
+  }
   await retry(noSession)
-  assert.ok(noSession.decision === undefined || typeof noSession.decision === 'object')
+  assert.equal(noSession.decision, undefined)
+  assert.match(readAutoLog(), /no session id to wait for; cooldown recorded only/)
 })
 
-test('step.failed event rescues failed sessions, ignores non-quota errors, and success clears state', async () => {
+test('step.failed rescues quota sessions via cooldown resume, ignores non-quota errors, and success clears state', async () => {
   await enableAutoReset()
   const { helper } = await setupPlugin({
     sessions: {
@@ -675,15 +713,25 @@ test('step.failed event rescues failed sessions, ignores non-quota errors, and s
     type: 'session.step.failed',
     data: {
       sessionID: 'ses_event',
-      error: { type: 'provider.free-limit', message: 'Free usage limit reached' },
+      error: {
+        type: 'provider.free-limit',
+        message: 'Free usage limit reached',
+        providerID: 'opencode',
+        modelID: 'deepseek-v4.1-flash-free',
+        retryAfterMs: 25,
+      },
     },
   })
   assert.equal(
-    await waitFor(() => helper.syntheticCalls.some((call) => call.sessionID === 'ses_event'), 20000),
+    await waitFor(() => helper.syntheticCalls.some((call) => call.sessionID === 'ses_event'), 5000),
     true,
   )
   const resumed = helper.syntheticCalls.find((call) => call.sessionID === 'ses_event')
   assert.match(resumed.text, /recover from event failure/)
+  const log = readAutoLog()
+  assert.match(log, /scheduled resume for ses_event at .* \(no WARP rotation\)/)
+  assert.match(log, /provider cooldown ended; resuming 1 session\(s\) without rotating WARP/)
+  assertNoRotation('step.failed quota recovery must not rotate WARP')
 
   const snapshotFile = join(dirs.stateDir, 'subagent-snapshot.json')
   assert.equal(existsSync(snapshotFile), true)
@@ -704,20 +752,22 @@ test('step.failed event rescues failed sessions, ignores non-quota errors, and s
   await sleep(20)
 })
 
-test('auto-reset off keeps quota handlers idle, and on resumes them', async () => {
+test('auto-reset off keeps quota handlers idle, and on records cooldowns and delays retries', async () => {
   const store = await import('../lib/store.mjs')
   store.setAutoReset(false)
+  const health = await import('../lib/provider-health.mjs')
   const { helper } = await setupPlugin({
     sessions: { ses_off: { id: 'ses_off', outcome: 'failed', time: { busy: 1, idle: 2 } } },
   })
   const retry = helper.hooks.get('retry')
   const offEvent = {
     sessionID: 'ses_off',
-    error: { type: 'provider.free-limit', message: 'Free usage limit reached' },
+    error: { type: 'provider.free-limit', message: 'Free usage limit reached', retryAfterMs: 30 },
   }
   await retry(offEvent)
   assert.equal(offEvent.decision, undefined)
-  assert.equal(existsSync(envBase.FAKE_CALLS), false)
+  assertNoRotation('quota handling must not rotate WARP')
+  assert.equal(health.listProviderCooldowns(Date.now(), { includeExpired: true }).length, 0)
 
   const on = await helper.commands.get('warpkit-autoreset').execute({
     sessionID: 'ses_cmd',
@@ -728,13 +778,16 @@ test('auto-reset off keeps quota handlers idle, and on resumes them', async () =
 
   const onEvent = {
     sessionID: 'ses_off',
-    error: { type: 'provider.free-limit', message: 'Free usage limit reached' },
+    error: { type: 'provider.free-limit', message: 'Free usage limit reached', retryAfterMs: 30 },
   }
   await retry(onEvent)
-  assert.deepEqual(onEvent.decision, { retry: true, delay: 2000 })
+  assert.equal(onEvent.decision && onEvent.decision.retry, true)
+  assert.ok(onEvent.decision.delay >= 900 && onEvent.decision.delay <= 2000)
+  assertNoRotation('quota handling must not rotate WARP')
+  assert.equal(health.listProviderCooldowns(Date.now(), { includeExpired: true }).length, 1)
 })
 
-test('in-place rotation failure never closes or kills OpenCode', async () => {
+test('quota failure never rotates WARP or closes OpenCode', async () => {
   await enableAutoReset()
   process.env.FAKE_ALWAYS_LIMITED = '1'
   const { helper } = await setupPlugin({
@@ -742,40 +795,61 @@ test('in-place rotation failure never closes or kills OpenCode', async () => {
   })
   const event = {
     sessionID: 'ses_fail',
-    error: { type: 'provider.free-limit', message: 'Free usage limit reached' },
+    error: {
+      type: 'provider.free-limit',
+      message: 'Free usage limit reached',
+      retryAfterMs: 40,
+    },
   }
   await helper.hooks.get('retry')(event)
-  assert.deepEqual(event.decision, { retry: true, delay: 30000 })
-  // The OpenCode app-stack shutdown/launch helpers are never invoked.
-  assert.equal(existsSync(envBase.FAKE_CALLS), true)
+  assert.equal(event.decision && event.decision.retry, true)
+  // No WARP rotation and no OpenCode app-stack close/spawn is invoked.
+  assertNoRotation('quota handling must not rotate WARP')
+  assert.equal(existsSync(envBase.FAKE_OPENCODE_CALLS), false)
   assert.equal(spawnSync('true').status, 0)
 })
 
-test('every-route-limited rotation pauses further WARP rotations during cooldown', async () => {
+test('manual in-place route maintenance reports explicit outcomes and never chases provider limits', async () => {
   await enableAutoReset()
+  // A provider free-limit signal must have no effect on explicit maintenance.
   process.env.FAKE_ALWAYS_LIMITED = '1'
-  process.env.WARPKIT_LIMITED_COOLDOWN_MS = '60000'
   const { helper } = await setupPlugin({
-    sessions: { ses_cool: { id: 'ses_cool', outcome: 'failed', time: { busy: 1, idle: 2 } } },
-  })
-  const retry = helper.hooks.get('retry')
-  const quotaEvent = () => ({
-    sessionID: 'ses_cool',
-    error: { type: 'provider.free-limit', message: 'Free usage limit reached' },
+    sessions: { ses_manual: { id: 'ses_manual', outcome: 'failed', time: { busy: 1, idle: 2 } } },
   })
 
-  const first = quotaEvent()
-  await retry(first)
-  assert.deepEqual(first.decision, { retry: true, delay: 30000 })
-  const callsAfterFirst = readText(envBase.FAKE_CALLS)
-  assert.match(callsAfterFirst, /tunnel rotate-keys/)
+  const first = await helper.rpcHandlers.runReset({})
+  assert.equal(first.ok, true, first.message)
+  assert.equal(first.busy, false)
+  assert.equal(first.outcome, 'MAINTAINED')
+  assert.match(first.message, /explicit route maintenance only: no provider quota probe, no limited-route chasing/)
+  assert.match(first.message, /route maintenance complete/)
+  assert.doesNotMatch(first.message, /every route limited|free route verified|free usage works again|limited cooldown/i)
 
-  const second = quotaEvent()
-  await retry(second)
-  assert.deepEqual(second.decision, { retry: true, delay: 90000 })
-  assert.equal(readText(envBase.FAKE_CALLS), callsAfterFirst, 'cooldown must skip another WARP rotation')
-  assert.match(
-    readText(join(dirs.tmpLogs, 'warpkit-auto.log')),
-    /every route was limited recently; waiting before rotating again/,
-  )
+  const logText = readAutoLog()
+  assert.match(logText, /child: started in-place route maintenance/)
+  assert.doesNotMatch(logText, /every route limited|limited cooldown|free usage works again/i)
+  const calls = readText(envBase.FAKE_CALLS)
+  assert.match(calls, /tunnel rotate-keys/)
+  const countRotations = () => (readText(envBase.FAKE_CALLS).match(/^tunnel rotate-keys$/gm) || []).length
+  const afterFirst = countRotations()
+  assert.equal(afterFirst, 1, 'one explicit maintenance performs one bounded refresh')
+
+  // A second explicit request is allowed immediately: maintenance is not a
+  // provider-quota cooldown and must not skip due to any prior "limited" state.
+  const second = await helper.rpcHandlers.runReset({})
+  assert.equal(second.ok, true, second.message)
+  assert.equal(second.outcome, 'MAINTAINED')
+  assert.equal(countRotations(), afterFirst + 1)
+
+  // Command entry point returns the same explicit maintenance text.
+  const cmdOut = await runCommandHelper(helper, 'warpkit-warp-maintain')
+  assert.match(cmdOut, /route maintenance complete/)
+  assert.equal(countRotations(), afterFirst + 2)
 })
+
+async function runCommandHelper(helper, name) {
+  const before = helper.syntheticCalls.length
+  await helper.commands.get(name).execute({ sessionID: 'ses_cmd', prompt: { text: name } })
+  assert.equal(helper.syntheticCalls.length, before + 1)
+  return helper.syntheticCalls.at(-1).text
+}

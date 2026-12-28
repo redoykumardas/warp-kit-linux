@@ -10,7 +10,6 @@
 import {
   stateDir,
   readState,
-  writeState,
   getPack,
   addPack,
   updatePack,
@@ -18,6 +17,7 @@ import {
   setActive,
   setAutoApply,
   setAutoReset,
+  updateState,
   setRestartInitiated,
   clearRestartInitiated,
   restartInitiated,
@@ -28,7 +28,6 @@ import {
   warpDry,
   warpApply,
   warpRestore,
-  warpCloseResetReopen,
   spawnAutoReset,
   rotateInPlace,
 } from './lib/warp.mjs';
@@ -43,24 +42,32 @@ import {
   snapshotEntriesFromSessions,
   mergeSnapshot,
   loadSnapshot,
-  saveSnapshot,
+  updateSnapshot,
   lastUserTask,
   nativeResumeReason,
   resumeTextWithContext,
 } from './lib/rescue.mjs';
 import { createGuardian } from './lib/warp-linux-guardian.mjs';
+import {
+  classifyProviderError,
+  resolveAuthorizedFallback,
+} from './lib/provider-policy.mjs';
+import {
+  recordProviderFailure,
+  listProviderCooldowns,
+  formatDuration,
+} from './lib/provider-health.mjs';
 import rpcContract from './rpc.cjs';
-import { appendFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { appendLogLine, privateLogPath } from './lib/warp-linux-common.mjs';
 
 const { WarpControl } = rpcContract;
 
-// Auto-reset diagnostics: one line per decision in %TEMP%\warpkit-auto.log,
-// so "did the hook fire?" is answerable after the fact.
+// Diagnostics: one line per decision in the user-private state log
+// (~/.local/state/opencode/warpkit-logs/auto.log, mode 0600 inside 0700 dir).
+// Never use a predictable shared /tmp path.
 function autoLog(line) {
   try {
-    appendFileSync(join(tmpdir(), 'warpkit-auto.log'), new Date().toISOString() + ' ' + line + '\n');
+    appendLogLine(privateLogPath(process.env, 'auto.log'), new Date().toISOString() + ' ' + line);
   } catch (_) {}
 }
 
@@ -70,14 +77,13 @@ const WARP_MODES = ['Full', 'KeysOnly', 'IdentityOnly'];
 
 // Process-wide rescue state. setup() runs once per location but the server
 // process is shared, so rotation coalescing / flip caps must live on
-// globalThis or parent+children in different locations would rotate twice.
+// globalThis or parent+children in different locations would overlap operations.
 const G = (globalThis.__warpkitRescue ||= {
   flips: new FlipTracker(),
   flight: new SingleFlight(),
   lastRotateOkAt: 0,
   lastRotateAttemptAt: 0,
   lastRotateFailAt: 0,
-  lastRotateLimitedAt: 0,
   resumedAt: new Map(),
   resumePassStarted: false,
   keysLogged: false,
@@ -192,8 +198,8 @@ function cmdAutoReset(prompt) {
   setAutoReset(value);
   if (!value) cancelGuardian('auto-reset turned off');
   return value
-    ? 'Auto-reset on limit is now on: when the free-usage limit hits, WARP reset runs automatically.'
-    : 'Auto-reset on limit is now off.';
+    ? 'Provider-cooldown recovery is now on: quota cooldowns are respected, sessions wait for the documented reset window, and WARP is never rotated to evade quotas.'
+    : 'Provider-cooldown recovery is now off.';
 }
 
 function cancelGuardian(reason) {
@@ -209,29 +215,34 @@ function cmdStatus() {
     const p = packs.find((x) => x.id === id);
     return p ? `${id} (${p.title})` : id;
   });
+  const cooldowns = listProviderCooldowns(Date.now());
   return [
     `Active packs: ${active.length ? active.join(', ') : 'none'}`,
     `Auto-apply: ${state.autoApply ? 'on' : 'off'}`,
+    cooldowns.length
+      ? `Provider cooldowns: ${cooldowns.map((c) => `${c.key} LIMITED until ${new Date(c.until).toISOString()} (${formatDuration(c.remainingMs)})`).join('; ')}`
+      : 'Provider cooldowns: none',
     `State dir: ${stateDir()}`,
     'offline: no key, no network',
   ].join('\n');
 }
 
 function cmdReset() {
-  const state = readState();
-  const packs = Array.isArray(state.packs) ? state.packs : [];
-  const seedIds = new Set(SEED_PACKS.map((p) => p.id));
-  const byId = new Map(packs.map((p) => [p.id, p]));
-  const seeds = SEED_PACKS.map((p) => ({
-    ...p,
-    tags: [...(p.tags || [])],
-    source: 'seed',
-    createdAt: (byId.get(p.id) && byId.get(p.id).createdAt) || new Date().toISOString(),
-  }));
-  // Keep local (user) packs untouched; replace only the seed ids.
-  const local = packs.filter((p) => p.source !== 'seed' && !seedIds.has(p.id));
-  writeState({ ...state, packs: [...seeds, ...local] });
-  return `Restored ${seeds.length} seed packs. Local packs kept: ${local.length}.`;
+  return updateState((state) => {
+    const packs = Array.isArray(state.packs) ? state.packs : [];
+    const seedIds = new Set(SEED_PACKS.map((p) => p.id));
+    const byId = new Map(packs.map((p) => [p.id, p]));
+    const seeds = SEED_PACKS.map((p) => ({
+      ...p,
+      tags: [...(p.tags || [])],
+      source: 'seed',
+      createdAt: (byId.get(p.id) && byId.get(p.id).createdAt) || new Date().toISOString(),
+    }));
+    // Keep local (user) packs untouched; replace only the seed ids.
+    const local = packs.filter((p) => p.source !== 'seed' && !seedIds.has(p.id));
+    state.packs = [...seeds, ...local];
+    return `Restored ${seeds.length} seed packs. Local packs kept: ${local.length}.`;
+  });
 }
 
 function warpMode(text) {
@@ -266,13 +277,28 @@ function cmdWarpRestore(prompt) {
 }
 
 function cmdWarpRestart(prompt) {
-  // Fire-and-forget: the launcher rotates WARP in place while OpenCode stays
-  // usable, then closes it once at the end and reopens it in a new terminal.
+  // Explicit full route-maintenance restart. The detached launcher refreshes
+  // the WARP route, then closes only the OpenCode PID supplied by the caller
+  // and reopens it. It never probes provider quotas.
   const mode = warpMode(rawArgs(prompt));
-  cancelGuardian('explicit restart requested');
+  cancelGuardian('explicit route-maintenance restart requested');
+  const r = spawnAutoReset(mode);
+  if (!r || !r.ok) {
+    return `${r && r.text ? r.text : 'warpkit: could not start route-maintenance restart.'}`;
+  }
   try { setRestartInitiated(Date.now()); } catch (_) {}
-  spawnAutoReset(mode);
-  return 'WARP reset started in a separate window.';
+  return `Explicit WARP route maintenance (${mode}) started; this OpenCode process will be closed and reopened.`;
+}
+
+async function cmdWarpMaintain() {
+  // Explicit in-place route maintenance: OpenCode stays open. Never called
+  // from provider quota handling and never probes provider usage.
+  cancelGuardian('explicit in-place route maintenance requested');
+  const r = await rotateInPlace('KeysOnly');
+  if (r && r.text) return r.text;
+  return r && r.ok
+    ? 'warpkit: route maintenance complete.'
+    : 'warpkit: route maintenance failed.';
 }
 
 const handlers = {
@@ -293,6 +319,7 @@ const handlers = {
   'warpkit-warp-identity': cmdWarpIdentity,
   'warpkit-warp-restore': cmdWarpRestore,
   'warpkit-warp-restart': cmdWarpRestart,
+  'warpkit-warp-maintain': cmdWarpMaintain,
 };
 
 function runCommand(name, prompt) {
@@ -300,6 +327,29 @@ function runCommand(name, prompt) {
   if (!handler) return `Unknown warpkit command: ${name}`;
   return handler(prompt);
 }
+
+// One source of truth for V2 and V1 command descriptions. Wording separates
+// explicit route maintenance from automatic provider-cooldown recovery.
+const COMMAND_DESCRIPTIONS = [
+  ['warpkit-list', 'List local prompt packs and mark the active ones.'],
+  ['warpkit-show', 'Print one pack body. Usage: warpkit-show <id>'],
+  ['warpkit-add', 'Create a pack. Usage: warpkit-add <id> <title>, body on following lines.'],
+  ['warpkit-edit', 'Replace a pack body. Usage: warpkit-edit <id>, new body on following lines.'],
+  ['warpkit-remove', 'Delete a pack. Usage: warpkit-remove <id>'],
+  ['warpkit-use', 'Set active packs. Usage: warpkit-use <id,id,...|none> (max 4).'],
+  ['warpkit-auto', 'Toggle injection. Usage: warpkit-auto <on|off>'],
+  ['warpkit-autoreset', 'Toggle automatic provider-cooldown recovery (waits for the documented reset; never rotates WARP for quota). Usage: warpkit-autoreset <on|off>'],
+  ['warpkit-status', 'Show active packs, autoApply, state dir, and offline status.'],
+  ['warpkit-reset', 'Restore the four seed packs, keeping local packs.'],
+  ['warpkit-warp-status', 'Read-only WARP status (warp-cli status + registration show).'],
+  ['warpkit-warp-dry', 'Dry-run explicit WARP route maintenance. Usage: warpkit-warp-dry [Full|KeysOnly|IdentityOnly].'],
+  ['warpkit-warp-apply', 'Apply explicit WARP route maintenance with sudo/pkexec elevation. Usage: warpkit-warp-apply [Full|KeysOnly|IdentityOnly].'],
+  ['warpkit-warp-keys', 'Apply explicit WARP route maintenance (KeysOnly) with sudo/pkexec elevation.'],
+  ['warpkit-warp-identity', 'Apply explicit WARP route maintenance (Full) with sudo/pkexec elevation.'],
+  ['warpkit-warp-restore', 'Restore a WARP backup with sudo/pkexec elevation. Usage: warpkit-warp-restore <id|last>.'],
+  ['warpkit-warp-maintain', 'Explicit in-place WARP route maintenance: refresh keys and reconnect once; OpenCode stays open; never for provider quota.'],
+  ['warpkit-warp-restart', 'Explicit WARP route maintenance that closes this OpenCode process and reopens it. Usage: warpkit-warp-restart [Full|KeysOnly|IdentityOnly].'],
+];
 
 // Both session hooks read state fresh on each event so on/off switches take
 // effect without a reload.
@@ -312,17 +362,9 @@ function addPacks(event) {
   }
 }
 
-// Shared by the retry hook and the event fallback. The CLI tags the zen free
-// limit as provider.free-limit; other quota shapes use provider.quota/go-*.
-const QUOTA_TYPE = /^provider\.(free-limit|quota|go-limit|chatgpt-limit|chatgpt-workspace-limit)$/;
-const QUOTA_TEXT = /FreeUsageLimitError|BudgetLimitError|GoUsageLimitError|free usage limit|usage limit reached|spend limit for this model|quota exceeded/i;
-function isQuotaError(error) {
-  if (!error) return false;
-  const type = String(error.type || '');
-  const message = String(error.message || '');
-  const body = String((error.response && error.response.body) || '');
-  return QUOTA_TYPE.test(type) || QUOTA_TEXT.test(message + ' ' + body) || error.status === 402;
-}
+// Quota detection lives in lib/provider-policy.mjs and is shared by the
+// retry hook, the event fallback and the CLI/guardian diagnostics. It keeps
+// quota exhaustion separate from network, auth, and generic rate-limit errors.
 
 export default {
   id: 'warp-kit',
@@ -347,14 +389,13 @@ export default {
     let guardian = G.guardian || null;
 
     // --- Subagent rescue -------------------------------------------------
-    // When the free-usage limit hits we rotate WARP in place (retry hook
-    // flips event.decision) so parent + child subagents stay in the same
-    // process and never die. The plugin never auto-closes OpenCode or
-    // restarts the terminal: while retries remain it keeps the step hidden
-    // behind a delayed retry, and if every route is still limited a
-    // background guardian keeps retrying with backoff and resumes the
-    // session with context once a free route appears. `/warpkit-warp-restart`
-    // remains available as an explicit full restart.
+    // A provider free-usage limit is a provider quota/cooldown, not a WARP
+    // route failure: refresh no route, record a provider/model cooldown that
+    // honors Retry-After, and keep parent + child subagents alive in the same
+    // process. While hidden retries remain the retry hook delays the step; at
+    // the bounded cap (or on step.failed) the guardian resumes the session
+    // with context once the documented cooldown passes. `/warpkit-warp-restart`
+    // and `warpkit reset` remain explicit manual WARP actions.
     // After an explicit plugin-led restart, a deferred pass re-prompts only
     // the children that OpenCode's own boot sweep did NOT already resume,
     // carrying their original task context so they continue the right work
@@ -446,7 +487,7 @@ export default {
           } catch (_) {}
           entry.savedAt = now;
         }
-        if (entries.length) saveSnapshot(mergeSnapshot(loadSnapshot(), entries));
+        if (entries.length) updateSnapshot((existing) => mergeSnapshot(existing, entries));
         autoLog(`snapshot: ${entries.length} session(s) recorded (trigger=${triggerSessionID || 'none'})`);
         return entries;
       } catch (e) {
@@ -455,63 +496,41 @@ export default {
       }
     };
 
-    // A recently verified rotation only coalesces bursts of quota errors from
-    // the same moment (parent + children). It must be short: a free route can
-    // be consumed again within a couple of minutes, and a stale cache would
-    // make the plugin think it already rotated while the limit is back.
-    const ROTATE_OK_COOLDOWN_MS = 20000;
-    const ROTATE_FAIL_COOLDOWN_MS = 30000;
-    const LIMITED_COOLDOWN_MS = 15 * 60 * 1000;
-    const limitedCooldownMs = () => {
-      const raw = Number(process.env.WARPKIT_LIMITED_COOLDOWN_MS);
-      return Number.isFinite(raw) && raw >= 0 ? raw : LIMITED_COOLDOWN_MS;
+    // A recently verified rotation only coalesces bursts of MANUAL in-place
+    // reset requests from the same moment. Provider quota errors never enter
+    // this path: rotating a WARP exit IP is not a quota reset.
+    const QUOTA_COOLDOWN_MS = 15 * 60 * 1000;
+    const quotaCooldownMs = () => {
+      const raw = Number(process.env.WARPKIT_QUOTA_COOLDOWN_MS ?? process.env.WARPKIT_LIMITED_COOLDOWN_MS);
+      return Number.isFinite(raw) && raw >= 0 ? raw : QUOTA_COOLDOWN_MS;
     };
-    // Delayed hidden retries while the session step is still retryable. The
-    // guardian takes over with its own backoff once these run out.
-    const FAIL_RETRY_DELAYS_MS = [30000, 90000, 180000];
-    const BUSY_RETRY_DELAYS_MS = [10000, 20000, 30000];
-    const retryDelayFor = (delays, attempt) =>
-      delays[Math.min(Math.max(attempt - 1, 0), delays.length - 1)];
-
-    const ensureRotated = (source, opts = {}) =>
-      G.flight.run('rotate', async () => {
-        const limitedCooldown = limitedCooldownMs();
-        if (G.lastRotateLimitedAt && Date.now() - G.lastRotateLimitedAt < limitedCooldown) {
-          autoLog(`${source}: every route was limited recently; waiting before rotating again`);
-          return { ok: false, skipped: true, limited: true, text: 'recent rotation found every route limited' };
-        }
-        if (!opts.bypassCooldown && Date.now() - G.lastRotateOkAt < ROTATE_OK_COOLDOWN_MS) {
-          return { ok: true, text: 'recent in-place rotation already verified free' };
-        }
-        if (!opts.bypassCooldown && Date.now() - G.lastRotateFailAt < ROTATE_FAIL_COOLDOWN_MS) {
-          autoLog(`${source}: recent in-place rotation failed; keeping OpenCode open (skip)`);
-          return { ok: false, skipped: true, text: 'recent in-place rotation failed' };
-        }
-        G.lastRotateAttemptAt = Date.now();
-        autoLog(`${source}: rotating WARP in place (OpenCode stays open, subagents survive)...`);
-        const r = await rotateInPlace('KeysOnly');
-        if (r.ok) {
-          G.lastRotateOkAt = Date.now();
-          G.lastRotateFailAt = 0;
-          G.lastRotateLimitedAt = 0;
-          autoLog(`${source}: in-place rotation verified free`);
-        } else if (r.busy) {
-          // Another reset holds the lock: not a route failure, so don't arm
-          // the failure cooldown. Callers wait or let their own flow finish.
-          autoLog(`${source}: another WARP reset is running; keeping OpenCode open`);
-        } else {
-          G.lastRotateFailAt = Date.now();
-          if (r.limited) {
-            G.lastRotateLimitedAt = Date.now();
-            autoLog(
-              `${source}: in-place rotation found every route limited; pausing rotations for ${Math.round(limitedCooldown / 1000)}s`,
-            );
-          } else {
-            autoLog(`${source}: in-place rotation did not clear the limit; keeping OpenCode open`);
-          }
-        }
-        return r;
-      });
+    const providerMaxRetryDelayMs = () => {
+      const raw = Number(process.env.WARPKIT_PROVIDER_MAX_RETRY_DELAY_MS);
+      return Number.isFinite(raw) && raw >= 250 ? raw : 30 * 60 * 1000;
+    };
+    const providerRetryDelay = (until, now = Date.now()) => {
+      const remaining = Math.max(0, Number(until) - now);
+      const withBuffer = remaining > 0 ? remaining + 1000 : 1000;
+      return Math.max(250, Math.min(providerMaxRetryDelayMs(), withBuffer));
+    };
+    const providerIdentity = (event) => {
+      const error = event && event.error;
+      const data = event && event.data && typeof event.data === 'object' ? event.data : {};
+      const errData = error && error.data && typeof error.data === 'object' ? error.data : {};
+      const modelRaw = event && (event.model || event.modelID)
+        || (error && (error.model || error.modelID))
+        || data.model || data.modelID || errData.model || errData.modelID || '';
+      const model = String(modelRaw || 'default').trim().slice(0, 160) || 'default';
+      let provider = String(
+        (event && (event.providerID || event.provider))
+        || (error && (error.providerID || error.provider))
+        || data.providerID || data.provider || errData.providerID || errData.provider
+        || '',
+      ).trim();
+      if (!provider && model.includes('/')) provider = model.split('/')[0];
+      return { provider: provider || 'unknown', model };
+    };
+    const formatUntil = (ms) => new Date(Number(ms)).toISOString();
 
     const resumeRecently = (sessionID) => {
       const at = G.resumedAt.get(sessionID) || 0;
@@ -539,52 +558,94 @@ export default {
 
     const bumpSnapshotAttempt = (sessionID) => {
       try {
-        const next = loadSnapshot()
+        updateSnapshot((list) => list
           .map((e) => (e.sessionID === sessionID ? { ...e, attempts: (e.attempts || 0) + 1 } : e))
-          .filter((e) => e.sessionID !== sessionID || e.attempts < MAX_RESUME_ATTEMPTS);
-        saveSnapshot(next);
+          .filter((e) => e.sessionID !== sessionID || e.attempts < MAX_RESUME_ATTEMPTS));
       } catch (_) {}
     };
 
     const dropSnapshotEntry = (sessionID) => {
       try {
-        saveSnapshot(loadSnapshot().filter((e) => e.sessionID !== sessionID));
+        updateSnapshot((list) => list.filter((e) => e.sessionID !== sessionID));
       } catch (_) {}
     };
 
-    // Retry hook path: rotate in place, then flip this step to retry. When the
-    // rotation finds no free route, keep the step hidden behind a delayed
-    // retry while flips remain; once the cap is reached hand the session to
-    // the background guardian, which keeps trying with backoff and resumes it
-    // automatically when a route frees up. Never closes OpenCode.
-    const handleQuotaRetry = async (event) => {
-      const source = `retry:${(event && event.error && event.error.type) || ''}`;
+    const recordQuotaCooldown = (source, event, state) => {
+      const { provider, model } = providerIdentity(event);
+      const health = recordProviderFailure({
+        provider,
+        model,
+        error: event && event.error,
+        quotaCooldownMs: quotaCooldownMs(),
+      });
+      const until = health.until != null
+        ? health.until
+        : Date.now() + quotaCooldownMs();
+      const remaining = Math.max(0, until - Date.now());
+      autoLog(
+        `${source}: LIMITED until ${formatUntil(until)} (${formatDuration(remaining)}) for ${health.key}; provider quota is not a WARP failure, no route rotation`,
+      );
+      const fallback = resolveAuthorizedFallback(state, model === 'default' ? '' : model);
+      if (fallback) {
+        // Fallback is only ever advisory here: the host owns model selection.
+        // Never switch models or invent credentials behind the user's back.
+        autoLog(`${source}: authorized fallback ${fallback} is configured for this session (advisory only)`);
+      }
+      return { health, provider, model, until };
+    };
+
+    // Retry hook path: for provider quota errors respect Retry-After and wait.
+    // Never rotate WARP on a quota refusal: a fresh exit IP is not a quota
+    // reset. Hidden retries are per-session bounded; when the cap is reached
+    // the guardian wakes the session at the cooldown reset time without
+    // touching the network. Other provider errors are classified and recorded
+    // only when they carry a cooldown signal.
+    const handleProviderError = async (event) => {
+      const error = event && event.error;
+      const classification = classifyProviderError(error);
+      const source = `retry:${(error && error.type) || classification.kind || ''}`;
       try {
-        if (!readState().autoReset) return;
+        const state = readState();
+        if (!state.autoReset) return;
+        if (classification.kind !== 'quota') {
+          if (
+            classification.retryAfterUntil != null ||
+            ['rate_limit', 'server', 'timeout'].includes(classification.kind)
+          ) {
+            const { provider, model } = providerIdentity(event);
+            const health = recordProviderFailure({
+              provider,
+              model,
+              error,
+              quotaCooldownMs: quotaCooldownMs(),
+            });
+            if (health.recorded && health.until != null) {
+              autoLog(
+                `${source}: provider ${classification.kind}/${classification.reason} cooldown until ${formatUntil(health.until)} (${formatDuration(health.remainingMs)}) for ${health.key}; WARP not rotated`,
+              );
+            }
+          } else {
+            autoLog(`${source}: non-quota provider error (${classification.kind}); not rotating WARP`);
+          }
+          return;
+        }
         const sessionID = event && event.sessionID;
-        await snapshotFor(sessionID);
-        if (sessionID && !G.flips.tryFlip(sessionID)) {
-          autoLog(`${source}: hidden retry cap reached for ${sessionID}; handing to background recovery`);
-          if (guardian) guardian.requestRecovery(sessionID, source);
-          return;
-        }
-        const flipsUsed = sessionID ? G.flips.count(sessionID) : 1;
-        const r = await ensureRotated(source, { bypassCooldown: flipsUsed > 1 });
-        if (r.ok) {
-          if (sessionID && guardian) guardian.clearPending(sessionID);
-          event.decision = { retry: true, delay: 2000 };
-          autoLog(`${source}: decision flipped to retry for ${sessionID}`);
-          return;
-        }
+        const { until } = recordQuotaCooldown(source, event, state);
         if (!sessionID) {
-          autoLog(`${source}: reset unavailable; leaving session open`);
+          autoLog(`${source}: no session id to wait for; cooldown recorded only`);
           return;
         }
-        const attempt = Math.min(flipsUsed, MAX_FLIPS);
-        const waitMs = retryDelayFor(r.busy ? BUSY_RETRY_DELAYS_MS : FAIL_RETRY_DELAYS_MS, attempt);
-        event.decision = { retry: true, delay: waitMs };
+        if (!G.flips.tryFlip(sessionID)) {
+          await snapshotFor(sessionID);
+          autoLog(`${source}: hidden retry cap reached for ${sessionID}; waiting for provider cooldown without rotating WARP`);
+          if (guardian) guardian.requestCooldownRecovery(sessionID, { until, source });
+          return;
+        }
+        const flipsUsed = G.flips.count(sessionID);
+        const delay = providerRetryDelay(until);
+        event.decision = { retry: true, delay };
         autoLog(
-          `${source}: ${r.busy ? 'another reset is running' : 'no free route yet'}; hidden retry ${attempt}/${MAX_FLIPS} in ${Math.round(waitMs / 1000)}s for ${sessionID}`,
+          `${source}: decision flipped to retry ${flipsUsed}/${MAX_FLIPS} in ${Math.round(delay / 1000)}s for ${sessionID} (provider cooldown, no WARP rotation)`,
         );
       } catch (e) {
         autoLog(`${source}: handler failed: ${errMsg(e)}`);
@@ -627,53 +688,58 @@ export default {
     };
 
     const recoverSession = async (sessionID, source) => {
-      try {
-        if (!readState().autoReset || !sessionID) return false;
-        const info = await getSessionInfo(sessionID);
-        if (sessionOutcome(info) === 'succeeded') {
-          dropSnapshotEntry(sessionID);
+      if (!sessionID) return false;
+      return G.flight.run(`recover:${sessionID}`, async () => {
+        try {
+          if (!readState().autoReset) return false;
+          const info = await getSessionInfo(sessionID);
+          if (sessionOutcome(info) === 'succeeded') {
+            dropSnapshotEntry(sessionID);
+            return false;
+          }
+          const entries = await snapshotFor(sessionID);
+          return (await resumeFromEntries(sessionID, entries, source)) > 0;
+        } catch (e) {
+          autoLog(`${source}: recovery resume failed for ${sessionID}: ${errMsg(e)}`);
           return false;
         }
-        const entries = await snapshotFor(sessionID);
-        return (await resumeFromEntries(sessionID, entries, source)) > 0;
-      } catch (e) {
-        autoLog(`${source}: recovery resume failed for ${sessionID}: ${errMsg(e)}`);
-        return false;
-      }
+      });
     };
 
     // step.failed path: the session settled terminally (retry hook exhausted
-    // or bypassed). Rotate in place, then re-prompt the session and any
-    // terminally-failed children — still no restart, so nothing goes stale.
-    // If rotation fails, schedule background recovery instead of giving up.
-    const rescueFailed = async (sessionID, source) => {
-      try {
-        if (!readState().autoReset || !sessionID) return;
-        const entries = await snapshotFor(sessionID);
-        const r = await ensureRotated(source);
-        if (!r.ok) {
-          if (guardian) guardian.requestRecovery(sessionID, source);
-          autoLog(`${source}: reset unavailable; keeping session open and scheduling background recovery`);
-          return;
+    // or bypassed). For a provider quota failure, snapshot the session and
+    // schedule a resume at the documented cooldown reset time — never rotate
+    // WARP to evade a provider quota.
+    const rescueFailed = async (sessionID, source, error) => {
+      if (!sessionID) return;
+      return G.flight.run(`rescue:${sessionID}`, async () => {
+        try {
+          const state = readState();
+          if (!state.autoReset) return;
+          const classification = classifyProviderError(error);
+          if (classification.kind !== 'quota') {
+            autoLog(`${source}: non-quota provider error (${classification.kind}); not scheduling quota recovery`);
+            return;
+          }
+          const { until } = recordQuotaCooldown(source, { sessionID, error }, state);
+          await snapshotFor(sessionID);
+          if (guardian) guardian.requestCooldownRecovery(sessionID, { until, source });
+          autoLog(`${source}: scheduled resume for ${sessionID} at ${formatUntil(until)} (no WARP rotation)`);
+        } catch (e) {
+          autoLog(`${source}: rescue failed: ${errMsg(e)}`);
         }
-        if (guardian) guardian.clearPending(sessionID);
-        await resumeFromEntries(sessionID, entries, source);
-      } catch (e) {
-        autoLog(`${source}: rescue failed: ${errMsg(e)}`);
-      }
+      });
     };
 
     // Start the background guardian once per server process. The health
     // timer checks WARP/proxy (and repairs this process's proxy env); the
-    // recovery timer retries exhausted rotations with backoff and resumes
-    // waiting sessions through recoverSession. Dispose is ref-counted so
-    // unloading one location doesn't stop the guardian for another.
+    // cooldown timer resumes provider-limited sessions when Retry-After/reset
+    // passes without rotating WARP. It has no route-rotation path. Dispose is
+    // ref-counted so unloading one location doesn't stop the guardian for
+    // another.
     if (!guardian) {
       guardian = createGuardian({
         enabled: () => readState().autoReset,
-        // Background retries are already spacing attempts with backoff, so
-        // they bypass the short interactive failure cooldown.
-        rotate: (source) => ensureRotated(source, { bypassCooldown: true }),
         onRecovered: async ({ sessionIDs, source }) => {
           for (const sid of sessionIDs) await recoverSession(sid, source);
         },
@@ -690,7 +756,7 @@ export default {
         const owner = guardian;
         G.guardianRefs = Math.max(0, (G.guardianRefs || 1) - 1);
         if (G.guardianRefs === 0 && G.guardian) {
-          try { G.guardian.stop(); } catch (_) {}
+          try { G.guardian.stop(); } catch (e) { autoLog(`guardian stop failed: ${errMsg(e)}`); }
           if (G.guardian === owner) G.guardian = null;
         }
       },
@@ -753,7 +819,14 @@ export default {
               }
             }
           }
-          saveSnapshot(keep);
+          // Only update/remove the entries this pass inspected; sessions
+          // snapshotted while the deferred pass was running must survive.
+          const byID = new Map(entries.map((e) => [e.sessionID, e]));
+          updateSnapshot((current) => current.flatMap((entry) => {
+            if (!byID.has(entry.sessionID)) return [entry];
+            const kept = keep.find((k) => k.sessionID === entry.sessionID);
+            return kept ? [kept] : [];
+          }));
         } catch (e) {
           autoLog(`restart-resume failed: ${errMsg(e)}`);
           try { clearRestartInitiated(); } catch (_) {}
@@ -762,25 +835,7 @@ export default {
     };
     scheduleRestartResume();
 
-    const commands = [
-      ['warpkit-list', 'List local prompt packs and mark the active ones.'],
-      ['warpkit-show', 'Print one pack body. Usage: warpkit-show <id>'],
-      ['warpkit-add', 'Create a pack. Usage: warpkit-add <id> <title>, body on following lines.'],
-      ['warpkit-edit', 'Replace a pack body. Usage: warpkit-edit <id>, new body on following lines.'],
-      ['warpkit-remove', 'Delete a pack. Usage: warpkit-remove <id>'],
-      ['warpkit-use', 'Set active packs. Usage: warpkit-use <id,id,...|none> (max 4).'],
-      ['warpkit-auto', 'Toggle injection. Usage: warpkit-auto <on|off>'],
-      ['warpkit-autoreset', 'Toggle automatic WARP reset when the free-usage limit hits. Usage: warpkit-autoreset <on|off>'],
-      ['warpkit-status', 'Show active packs, autoApply, state dir, and offline status.'],
-      ['warpkit-reset', 'Restore the four seed packs, keeping local packs.'],
-      ['warpkit-warp-status', 'Read-only WARP status (warp-cli status + registration show).'],
-      ['warpkit-warp-dry', 'Dry-run WARP reset. Usage: warpkit-warp-dry [Full|KeysOnly|IdentityOnly].'],
-      ['warpkit-warp-apply', 'Apply WARP reset with UAC elevation. Usage: warpkit-warp-apply [Full|KeysOnly|IdentityOnly].'],
-      ['warpkit-warp-keys', 'Apply WARP reset (KeysOnly) with UAC elevation.'],
-      ['warpkit-warp-identity', 'Apply WARP reset (Full) with UAC elevation.'],
-      ['warpkit-warp-restore', 'Restore a WARP backup with UAC elevation. Usage: warpkit-warp-restore <id|last>.'],
-      ['warpkit-warp-restart', 'Close OpenCode, run WARP reset, then reopen OpenCode. Usage: warpkit-warp-restart [Full|KeysOnly|IdentityOnly].'],
-    ];
+    const commands = COMMAND_DESCRIPTIONS;
 
     try {
       track(await ctx.command.transform((editor) => {
@@ -791,7 +846,7 @@ export default {
             execute: async ({ sessionID, prompt }) => {
               let text;
               try {
-                text = runCommand(name, prompt);
+                text = await runCommand(name, prompt);
               } catch (e) {
                 text = `warpkit: ${errMsg(e)}`;
               }
@@ -800,8 +855,8 @@ export default {
           }));
         }
       }));
-    } catch (_) {
-      // Command registration is best-effort; hooks still work if it fails.
+    } catch (e) {
+      autoLog(`command registration failed: ${errMsg(e)}`);
     }
 
     try {
@@ -809,7 +864,7 @@ export default {
         track(editor.add({
           name: 'warpkit_reset',
           namespace: 'warpkit',
-          description: 'Local Cloudflare WARP reset utility (status, dry-run, apply, keys, identity, restore).',
+          description: 'Local Cloudflare WARP route-maintenance utility (status, dry-run, apply, keys, identity, restore). Provider quotas are never evaded.',
           input: {
             type: 'object',
             properties: {
@@ -860,16 +915,20 @@ export default {
           },
         }));
       }));
-    } catch (_) {
-      // Tool registration is best-effort; hooks and commands still work.
+    } catch (e) {
+      autoLog(`tool registration failed: ${errMsg(e)}`);
     }
 
     try {
       track(await ctx.session.hook('context', addPacks));
-    } catch (_) {}
+    } catch (e) {
+      autoLog(`context hook registration failed: ${errMsg(e)}`);
+    }
     try {
       track(await ctx.session.hook('compaction', addPacks));
-    } catch (_) {}
+    } catch (e) {
+      autoLog(`compaction hook registration failed: ${errMsg(e)}`);
+    }
 
     // RPC for the GUI toggle: the window cannot read state.json, so it asks the
     // server for the real on/off value and writes changes back through here.
@@ -892,32 +951,50 @@ export default {
           return { enabled: Boolean(readState().autoReset) };
         },
         runReset: async () => {
-          // Manual button: rotate in place (subagents survive). Never closes
-          // the app or restarts the terminal automatically.
-          // Fire-and-forget so the GUI call returns immediately.
-          void (async () => {
-            await snapshotFor(null);
-            await ensureRotated('rpc-runReset');
-          })();
-          return { started: true };
+          // Explicit in-place route maintenance for the GUI/TUI button. It
+          // never closes the app, never probes provider quotas, and returns an
+          // explicit outcome instead of fire-and-forget.
+          try {
+            cancelGuardian('rpc explicit route maintenance');
+            const r = await rotateInPlace('KeysOnly');
+            return {
+              ok: Boolean(r && r.ok),
+              busy: Boolean(r && r.busy),
+              outcome: r && r.ok ? 'MAINTAINED' : r && r.busy ? 'BUSY' : 'FAILED',
+              message: (r && r.text) || (r && r.ok ? 'Route maintenance complete.' : 'Route maintenance failed.'),
+            };
+          } catch (e) {
+            return {
+              ok: false,
+              busy: false,
+              outcome: 'FAILED',
+              message: `warpkit: ${errMsg(e)}`,
+            };
+          }
         },
       }));
-    } catch (_) {}
+    } catch (e) {
+      autoLog(`RPC registration failed: ${errMsg(e)}`);
+    }
 
     // Auto-reset primary path: the retry hook is awaited by the host and its
-    // decision is mutable — rotate WARP in place, then flip to retry. The
-    // session (and every subagent) never leaves the process.
+    // decision is mutable — classify the provider error, record cooldown /
+    // Retry-After, and delay bounded hidden retries when quota-limited. No
+    // WARP rotation happens here, so the session (and every subagent) never
+    // leaves the process and quotas are not evaded.
     try {
       track(await ctx.session.hook('retry', async (event) => {
-        const error = event && event.error;
-        if (isQuotaError(error)) await handleQuotaRetry(event);
+        if (event && event.error) await handleProviderError(event);
       }));
-    } catch (_) {}
+    } catch (e) {
+      autoLog(`retry hook registration failed: ${errMsg(e)}`);
+    }
 
     // Event fallback: session.step.failed is exactly what the desktop UI uses
     // for this error type, and it also covers paths that bypass the retry
     // controller (hop exhausted, hook unavailable). Those sessions settled
-    // terminally, so rescue = rotate (usually already done) + synthetic resume.
+    // terminally, so rescue = snapshot + schedule synthetic resume at the
+    // provider cooldown reset (never a WARP rotation).
     try {
       const controller = new AbortController();
       void (async () => {
@@ -929,13 +1006,19 @@ export default {
             if (ev.type === 'session.step.failed') {
               const error = (ev.data && ev.data.error) || {};
               const sid = (ev.data && ev.data.sessionID) || ev.sessionID;
-              if (isQuotaError(error)) void rescueFailed(sid, `event:step.failed:${error.type || ''}`);
+              if (classifyProviderError(error).kind === 'quota') {
+                void rescueFailed(sid, `event:step.failed:${error.type || ''}`, error);
+              }
             }
           }
-        } catch (_) {}
+        } catch (e) {
+          if (!controller.signal.aborted) autoLog(`event subscription failed: ${errMsg(e)}`);
+        }
       })();
       track({ dispose: () => controller.abort() });
-    } catch (_) {}
+    } catch (e) {
+      autoLog(`event subscription registration failed: ${errMsg(e)}`);
+    }
 
     // Success clears flip counts / resume marks / snapshot entries for that
     // session, so the next incident starts fresh.
@@ -952,13 +1035,17 @@ export default {
             G.resumedAt.delete(id);
             if (guardian) guardian.clearPending(id);
             try {
-              saveSnapshot(loadSnapshot().filter((e) => e.sessionID !== id));
+              updateSnapshot((list) => list.filter((e) => e.sessionID !== id));
             } catch (_) {}
           }
-        } catch (_) {}
+        } catch (e) {
+          if (!controller.signal.aborted) autoLog(`event subscription failed: ${errMsg(e)}`);
+        }
       })();
       track({ dispose: () => controller.abort() });
-    } catch (_) {}
+    } catch (e) {
+      autoLog(`event subscription registration failed: ${errMsg(e)}`);
+    }
 
     return () => {
       for (const registration of disposers) {
@@ -975,25 +1062,7 @@ export default {
     return {
       config: async (config) => {
         if (!config.command) config.command = {};
-        for (const [name, description] of Object.entries({
-          'warpkit-list': 'List local prompt packs and mark the active ones.',
-          'warpkit-show': 'Print one pack body. Usage: warpkit-show <id>',
-          'warpkit-add': 'Create a pack. Usage: warpkit-add <id> <title>, body on following lines.',
-          'warpkit-edit': 'Replace a pack body. Usage: warpkit-edit <id>, new body on following lines.',
-          'warpkit-remove': 'Delete a pack. Usage: warpkit-remove <id>',
-          'warpkit-use': 'Set active packs. Usage: warpkit-use <id,id,...|none> (max 4).',
-          'warpkit-auto': 'Toggle injection. Usage: warpkit-auto <on|off>',
-          'warpkit-autoreset': 'Toggle automatic WARP reset when the free-usage limit hits. Usage: warpkit-autoreset <on|off>',
-          'warpkit-status': 'Show active packs, autoApply, state dir, and offline status.',
-          'warpkit-reset': 'Restore the four seed packs, keeping local packs.',
-          'warpkit-warp-status': 'Read-only WARP status (warp-cli status + registration show).',
-          'warpkit-warp-dry': 'Dry-run WARP reset. Usage: warpkit-warp-dry [Full|KeysOnly|IdentityOnly].',
-          'warpkit-warp-apply': 'Apply WARP reset with UAC elevation. Usage: warpkit-warp-apply [Full|KeysOnly|IdentityOnly].',
-          'warpkit-warp-keys': 'Apply WARP reset (KeysOnly) with UAC elevation.',
-          'warpkit-warp-identity': 'Apply WARP reset (Full) with UAC elevation.',
-          'warpkit-warp-restore': 'Restore a WARP backup with UAC elevation. Usage: warpkit-warp-restore <id|last>.',
-          'warpkit-warp-restart': 'Close OpenCode, run WARP reset, then reopen OpenCode. Usage: warpkit-warp-restart [Full|KeysOnly|IdentityOnly].',
-        })) {
+        for (const [name, description] of COMMAND_DESCRIPTIONS) {
           config.command[name] = { description, template: '' };
         }
       },
@@ -1010,7 +1079,7 @@ export default {
         if (!Object.prototype.hasOwnProperty.call(handlers, name)) return;
         let text;
         try {
-          text = runCommand(name, { text: (input && input.arguments) || '' });
+          text = await runCommand(name, { text: (input && input.arguments) || '' });
         } catch (e) {
           text = `warpkit: ${errMsg(e)}`;
         }

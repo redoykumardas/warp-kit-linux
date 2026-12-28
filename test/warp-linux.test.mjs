@@ -18,12 +18,13 @@ const ENV_KEYS = [
   'PATH', 'HOME', 'XDG_STATE_HOME', 'XDG_DATA_HOME', 'DISPLAY', 'WAYLAND_DISPLAY',
   'TMPDIR', 'TMP', 'TEMP',
   'WARPKIT_WARP_STATE_DIR', 'WARPKIT_SYSTEM_ROOT', 'WARPKIT_FAST_TIMING',
+  'WARPKIT_HELPER_PATH', 'WARPKIT_RESTART_PID', 'FAKE_SUDO_LOG', 'FAKE_PKEXEC_LOG',
   'WARPKIT_WARP_CLI', 'WARPKIT_SYSTEMCTL', 'WARPKIT_CURL', 'WARPKIT_OPENCODE',
   'WARPKIT_NODE', 'WARPKIT_NO_APP_KILL', 'WARPKIT_NO_LAUNCH', 'WARPKIT_LAUNCH_CWD',
   'FAKE_STATE_DIR', 'FAKE_CALLS', 'FAKE_SVC_STATE', 'FAKE_SYSTEMCTL_CALLS',
   'FAKE_CURL_CALLS', 'FAKE_OPENCODE_CALLS', 'FAKE_LICENSE', 'FAKE_PROXY_MODE',
   'FAKE_PROXY_PORT', 'FAKE_NEW_CONF', 'FAKE_FAIL_STEP', 'FAKE_ALWAYS_LIMITED',
-  'FAKE_STATUS',
+  'FAKE_PROBE_UNKNOWN', 'FAKE_STATUS', 'FAKE_TRACE_WARP_OFF',
 ]
 
 let savedEnv
@@ -126,9 +127,10 @@ beforeEach(() => {
     "const fs = require('fs');",
     "const path = require('path');",
     'const args = process.argv.slice(2);',
-    "if (process.env.FAKE_CURL_CALLS) fs.appendFileSync(process.env.FAKE_CURL_CALLS, args.join(' ') + '\\n');",
+    "let stdin = ''; try { stdin = fs.readFileSync(0, 'utf8'); } catch (_) {}",
+    "if (process.env.FAKE_CURL_CALLS) fs.appendFileSync(process.env.FAKE_CURL_CALLS, JSON.stringify({ args, stdin }) + '\\n');",
     "let idx = 0; try { idx = Number(fs.readFileSync(path.join(process.env.FAKE_STATE_DIR, 'ip-index'), 'utf8')) || 0; } catch (_) {}",
-    "process.stdout.write('ip=203.0.113.' + (idx + 1) + '\\nwarp=on\\n');",
+    "process.stdout.write('ip=203.0.113.' + (idx + 1) + '\\nwarp=' + (process.env.FAKE_TRACE_WARP_OFF === '1' ? 'off' : 'on') + '\\n');",
   ])
 
   writeExec(join(bin, 'opencode'), [
@@ -137,6 +139,7 @@ beforeEach(() => {
     'const args = process.argv.slice(2);',
     "if (process.env.FAKE_OPENCODE_CALLS) fs.appendFileSync(process.env.FAKE_OPENCODE_CALLS, JSON.stringify({ args, xdgState: process.env.XDG_STATE_HOME, httpsProxy: process.env.HTTPS_PROXY || null }) + '\\n');",
     "let idx = 0; try { idx = Number(fs.readFileSync(path.join(process.env.FAKE_STATE_DIR, 'ip-index'), 'utf8')) || 0; } catch (_) {}",
+    "if (process.env.FAKE_PROBE_UNKNOWN === '1') { process.stdout.write('probe text without a verdict\\n'); process.exit(0); }",
     "if (process.env.FAKE_ALWAYS_LIMITED === '1' || idx === 0) { process.stderr.write('FreeUsageLimitError: Free usage limit reached\\n'); process.exit(1); }",
     "process.stdout.write('FC_OK\\n');",
   ])
@@ -210,6 +213,7 @@ test('dry-run explains the Linux plan, validates proxy, and mutates nothing', ()
   assert.match(r.text, /local proxy port 40000/)
   assert.match(r.text, /tunnel rotate-keys/)
   assert.match(r.text, /Dry run only\. Nothing was changed\./)
+  assert.doesNotMatch(r.text, /-Apply/)
   assert.ok(!r.text.includes('bob:pw'), 'proxy credentials must be redacted')
   assert.ok(r.text.includes('[redacted]@'), 'proxy userinfo must be replaced with a marker')
   assert.equal(existsSync(join(dirs.warpRoot, 'backups')), false, 'dry-run must not create backups')
@@ -281,6 +285,11 @@ test('KeysOnly apply backs up state, rotates keys, keeps conf, and restore round
   assert.equal(readText(join(backupDir, 'conf.json')), originals.conf)
   assert.equal(readText(join(backupDir, 'warp.db')), originals.db)
   assert.equal(readText(join(backupDir, 'auth.json')), originals.auth)
+  assert.deepEqual(
+    readdirSync(backupDir).filter((name) => name.includes('.tmp-')),
+    [],
+    'atomic backup writes must not leave temp files',
+  )
 
   // Mutate live files then restore last.
   writeFileSync(join(dirs.warpState, 'conf.json'), 'broken')
@@ -347,93 +356,172 @@ test('Full apply re-registers identity and rolls back when a step fails', () => 
   assert.ok(manifests.some((m) => m.status === 'restored'), 'failed apply must restore its backup')
 })
 
-test('rotateInPlace keeps OpenCode open, rotates keys, and verifies free usage', async () => {
+test('rotateInPlace keeps OpenCode open, performs one bounded route refresh, and never probes provider usage', async () => {
   const result = await warp.rotateInPlace('KeysOnly', { timeoutMs: 30000 })
   assert.equal(result.ok, true, result.text)
+  assert.equal(result.outcome, 'MAINTAINED')
+  assert.equal(result.maintained, true)
+  assert.equal(result.routeChanged, true)
   assert.equal(result.limited, false)
+  assert.equal(result.unknown, false)
+  assert.match(result.text, /explicit route maintenance only: no provider quota probe, no limited-route chasing/)
   assert.match(result.text, /keeping OpenCode open \(NoClose\)/)
-  assert.match(result.text, /exit changed: 203\.0\.113\.1 -> 203\.0\.113\.2/)
-  assert.match(result.text, /free usage works again\./)
-  assert.match(result.text, /done\. back to vibecoding\./)
+  assert.match(result.text, /route refreshed: exit changed 203\.0\.113\.1 -> 203\.0\.113\.2/)
+  assert.match(result.text, /route maintenance complete\./)
+  assert.doesNotMatch(result.text, /free usage works again|every route limited|in-place rotation found/)
   assert.equal(existsSync(join(dirs.xdgState, 'opencode', 'warpkit-auth-reset')), false)
   assert.equal(existsSync(join(dirs.xdgState, 'opencode', 'warpkit-usage-reset')), false)
   assert.equal(existsSync(join(dirs.xdgState, 'opencode', 'warpkit-reset.lock')), false)
+  assert.equal(existsSync(join(dirs.xdgState, 'opencode', 'warpkit-bad-ips.json')), false)
 
   const calls = readText(process.env.FAKE_CALLS)
   assert.match(calls, /^connect/m)
   assert.match(calls, /tunnel rotate-keys/)
   assert.match(calls, /^disconnect/m)
-  const probeCalls = readText(process.env.FAKE_OPENCODE_CALLS).trim().split('\n').map((l) => JSON.parse(l))
-  assert.ok(probeCalls.length >= 4)
-  for (const c of probeCalls) {
-    assert.ok(c.args.includes('--standalone'))
-    assert.ok(c.args.includes('opencode/deepseek-v4.1-flash-free'))
-    assert.ok(!c.xdgState || c.xdgState.includes('warpkit-probe-'), 'probe must use isolated XDG dirs')
-    assert.equal(c.httpsProxy, null, 'tunnel mode must unset proxy env for the probe')
-  }
+  assert.equal((calls.match(/tunnel rotate-keys/g) || []).length, 1, 'single bounded refresh')
+  assert.equal(
+    existsSync(process.env.FAKE_OPENCODE_CALLS),
+    false,
+    'route maintenance must not run provider usage probes',
+  )
+  const logDir = join(dirs.xdgState, 'opencode', 'warpkit-logs')
+  const resetLogs = readdirSync(logDir).filter((name) => /^reset-.*\.log$/.test(name))
+  assert.ok(resetLogs.length >= 1, 'private route-maintenance log must be written')
+  assert.match(readText(join(logDir, resetLogs[0])), /no provider quota probe/)
 })
 
-test('rotateInPlace uses the detected local proxy port and proxy env when WARP is in proxy mode', async () => {
+test('rotateInPlace uses the detected local proxy port and passes proxy config via stdin', async () => {
   process.env.FAKE_PROXY_MODE = '1'
   process.env.FAKE_PROXY_PORT = '40123'
   const result = await warp.rotateInPlace('KeysOnly', { timeoutMs: 30000 })
   assert.equal(result.ok, true, result.text)
   assert.match(result.text, /WARP is in proxy mode \(port 40123\)/)
-  const curlCalls = readText(process.env.FAKE_CURL_CALLS)
-  assert.match(curlCalls, /-x http:\/\/127\.0\.0\.1:40123/)
-  const probeCalls = readText(process.env.FAKE_OPENCODE_CALLS).trim().split('\n').map((l) => JSON.parse(l))
-  assert.ok(probeCalls.some((c) => c.httpsProxy === 'http://127.0.0.1:40123'))
+  assert.match(result.text, /route maintenance complete\./)
+  const curlCalls = readText(process.env.FAKE_CURL_CALLS).trim().split('\n').map((l) => JSON.parse(l))
+  assert.ok(curlCalls.length >= 2)
+  for (const call of curlCalls) {
+    assert.equal(call.args.includes('-x'), false, 'proxy URL must not be passed in argv')
+    assert.ok(call.args.includes('--config') && call.args.includes('-'), 'proxy config must come from stdin')
+    assert.equal(call.args.some((a) => a.includes('40123')), false)
+    assert.match(call.stdin, /proxy = "http:\/\/127\.0\.0\.1:40123"/)
+  }
+  assert.equal(existsSync(process.env.FAKE_OPENCODE_CALLS), false, 'no provider probes in proxy mode')
 })
 
-test('rotateInPlace reports failure, writes the reset marker, and remembers bad exit buckets', async () => {
-  process.env.FAKE_ALWAYS_LIMITED = '1'
+test('rotateInPlace reports a bounded maintenance failure without limited-route bookkeeping', async () => {
+  process.env.FAKE_FAIL_STEP = 'tunnel rotate-keys'
   const result = await warp.rotateInPlace('KeysOnly', { timeoutMs: 30000 })
   assert.equal(result.ok, false)
-  assert.equal(result.limited, true)
-  assert.match(result.text, /rotating the local proxy route \(attempt 1 of 3\)/)
-  assert.match(result.text, /rotating the local proxy route \(attempt 3 of 3\)/)
-  assert.match(result.text, /the limit was still counted after this route\./)
-  assert.ok(existsSync(join(dirs.xdgState, 'opencode', 'warpkit-usage-reset')))
+  assert.equal(result.outcome, 'FAILED')
+  assert.equal(result.maintained, false)
+  assert.equal(result.limited, false)
+  assert.equal(result.unknown, true)
+  assert.match(result.text, /warp-cli route maintenance failed: fake failure at tunnel rotate-keys/)
+  assert.doesNotMatch(result.text, /free usage works again|every route limited/)
+  assert.equal((readText(process.env.FAKE_CALLS).match(/tunnel rotate-keys/g) || []).length, 1)
+  assert.equal(existsSync(join(dirs.xdgState, 'opencode', 'warpkit-bad-ips.json')), false)
+  assert.equal(existsSync(join(dirs.xdgState, 'opencode', 'warpkit-usage-reset')), false)
   assert.equal(existsSync(join(dirs.xdgState, 'opencode', 'warpkit-reset.lock')), false)
-  const bad = JSON.parse(readText(join(dirs.xdgState, 'opencode', 'warpkit-bad-ips.json')))
-  assert.ok(bad['203.0.113.2'] > 0)
-  assert.ok(bad['203.0.113.3'] > 0)
-  assert.ok(bad['203.0.113.4'] > 0)
 })
 
-test('full restart rotates before closing, keeps auth, and relaunches (without killing the test process)', () => {
-  process.env.WARPKIT_NO_APP_KILL = '1'
+test('rotateInPlace treats an unverified trace as failure, never success', async () => {
+  process.env.FAKE_TRACE_WARP_OFF = '1'
+  const result = await warp.rotateInPlace('KeysOnly', { timeoutMs: 30000 })
+  assert.equal(result.ok, false)
+  assert.equal(result.outcome, 'FAILED')
+  assert.equal(result.unknown, true)
+  assert.equal(result.maintained, false)
+  assert.equal(result.limited, false)
+  assert.match(result.text, /could not verify the route after key refresh/)
+  assert.doesNotMatch(result.text, /route maintenance complete|free usage works again/)
+  assert.equal((readText(process.env.FAKE_CALLS).match(/tunnel rotate-keys/g) || []).length, 1)
+  assert.equal(existsSync(join(dirs.xdgState, 'opencode', 'warpkit-usage-reset')), false)
+  assert.equal(existsSync(join(dirs.xdgState, 'opencode', 'warpkit-reset.lock')), false)
+})
+
+test('full restart refreshes the route before closing only the targeted OpenCode PID and preserves auth', async () => {
   process.env.WARPKIT_NO_LAUNCH = '1'
   mkdirSync(join(dirs.home, '.local', 'share', 'opencode'), { recursive: true })
   writeFileSync(join(dirs.home, '.local', 'share', 'opencode', 'auth.json'), '{"token":"keep"}')
   mkdirSync(join(dirs.xdgData, 'opencode'), { recursive: true })
   writeFileSync(join(dirs.xdgData, 'opencode', 'auth.json'), '{"token":"keep2"}')
   process.env.FAKE_NEW_CONF = '1'
-
-  const result = runRestartCommand({ mode: 'Full', env: process.env })
-  assert.equal(result.ok, true, result.text)
-  assert.match(result.text, /closing OpenCode for the fresh restart/)
-  assert.match(result.text, /reopening OpenCode on the fresh route/)
-  assert.match(result.text, /free usage works again\./)
-  assert.match(result.text, /OpenCode relaunched \(launch skipped by WARPKIT_NO_LAUNCH\)\./)
-  assert.ok(
-    result.text.indexOf('free usage works again') < result.text.indexOf('closing OpenCode for the fresh restart'),
-    'rotation must finish before OpenCode is closed',
-  )
-  assert.equal(readText(join(dirs.home, '.local', 'share', 'opencode', 'auth.json')), '{"token":"keep"}')
-  assert.equal(readText(join(dirs.xdgData, 'opencode', 'auth.json')), '{"token":"keep2"}')
-  assert.equal(existsSync(join(dirs.xdgState, 'opencode', 'warpkit-auth-reset')), false)
-  assert.equal(existsSync(join(dirs.xdgState, 'opencode', 'warpkit-usage-reset')), false)
-  assert.equal(existsSync(join(dirs.xdgState, 'opencode', 'warpkit-reset.lock')), false)
-  const calls = readText(process.env.FAKE_CALLS)
-  assert.match(calls, /tunnel rotate-keys/)
-  assert.doesNotMatch(calls, /registration new/)
+  // A long-lived fake OpenCode process that the restart is allowed to close.
+  writeExec(join(dirs.bin, 'opencode'), ['setInterval(() => {}, 1000);'])
+  const target = spawn(join(dirs.bin, 'opencode'), [], { stdio: 'ignore' })
+  const exited = new Promise((resolve) => target.once('exit', resolve))
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    process.env.WARPKIT_RESTART_PID = String(target.pid)
+    const result = runRestartCommand({ mode: 'Full', env: process.env })
+    assert.equal(result.ok, true, result.text)
+    assert.equal(result.outcome, 'MAINTAINED')
+    assert.match(result.text, /route maintenance complete\./)
+    assert.match(result.text, /targeted OpenCode process closed\./)
+    assert.match(result.text, /OpenCode relaunched \(launch skipped by WARPKIT_NO_LAUNCH\)\./)
+    assert.doesNotMatch(result.text, /free usage works again/)
+    assert.ok(
+      result.text.indexOf('route maintenance complete') < result.text.indexOf('targeted OpenCode process closed'),
+      'route maintenance must finish before OpenCode is closed',
+    )
+    await Promise.race([exited, new Promise((_, reject) => setTimeout(() => reject(new Error('target did not exit')), 3000))])
+    assert.equal(readText(join(dirs.home, '.local', 'share', 'opencode', 'auth.json')), '{"token":"keep"}')
+    assert.equal(readText(join(dirs.xdgData, 'opencode', 'auth.json')), '{"token":"keep2"}')
+    assert.equal(existsSync(join(dirs.xdgState, 'opencode', 'warpkit-auth-reset')), false)
+    assert.equal(existsSync(join(dirs.xdgState, 'opencode', 'warpkit-usage-reset')), false)
+    assert.equal(existsSync(join(dirs.xdgState, 'opencode', 'warpkit-reset.lock')), false)
+    const calls = readText(process.env.FAKE_CALLS)
+    assert.match(calls, /tunnel rotate-keys/)
+    assert.doesNotMatch(calls, /registration new/)
+    assert.doesNotMatch(calls, /registration show/)
+    assert.equal(existsSync(process.env.FAKE_OPENCODE_CALLS), false, 'no provider probes')
+  } finally {
+    try { target.kill('SIGKILL') } catch (_) {}
+  }
 })
 
+test('full restart scopes termination to the explicitly targeted verified OpenCode PID', async () => {
+  process.env.WARPKIT_NO_LAUNCH = '1'
+  process.env.FAKE_NEW_CONF = '1'
+  // Long-lived fake OpenCode process for the PID-targeting checks.
+  writeExec(join(dirs.bin, 'opencode'), ['setInterval(() => {}, 1000);'])
+  const spawnFake = () => {
+    const child = spawn(join(dirs.bin, 'opencode'), [], { stdio: 'ignore' })
+    child.on('error', () => {})
+    return child
+  }
+  const target = spawnFake()
+  const bystander = spawnFake()
+  const outsider = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+  const exited = new Promise((resolve) => target.once('exit', resolve))
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 120))
+    process.env.WARPKIT_RESTART_PID = String(target.pid)
+    const result = runRestartCommand({ mode: 'Full', env: process.env })
+    assert.equal(result.ok, true, result.text)
+    assert.match(result.text, /targeted OpenCode process closed/)
+    await Promise.race([exited, new Promise((_, reject) => setTimeout(() => reject(new Error('target did not exit')), 3000))])
+    assert.doesNotThrow(() => process.kill(bystander.pid, 0), 'unrelated OpenCode instance must survive')
+    assert.doesNotThrow(() => process.kill(outsider.pid, 0), 'unrelated process must survive')
 
-test('non-root warpApply tries sudo -n, falls back to a manual command, and never leaks proxy credentials', () => {
+    // A PID that is not the current user's verified OpenCode process is refused.
+    process.env.WARPKIT_RESTART_PID = String(outsider.pid)
+    const refused = runRestartCommand({ mode: 'Full', env: process.env })
+    assert.equal(refused.ok, false, refused.text)
+    assert.match(refused.text, /Refusing to terminate PID .*verified OpenCode process/)
+    assert.doesNotThrow(() => process.kill(outsider.pid, 0), 'unverified PID must not be signalled')
+    assert.doesNotThrow(() => process.kill(bystander.pid, 0), 'bystander must remain alive after refused restart')
+  } finally {
+    for (const child of [target, bystander, outsider]) {
+      try { child.kill('SIGKILL') } catch (_) {}
+    }
+  }
+})
+
+test('non-root warpApply refuses elevation without a verified root-owned helper and never leaks proxy credentials', () => {
   delete process.env.DISPLAY
   delete process.env.WAYLAND_DISPLAY
+  process.env.WARPKIT_HELPER_PATH = join(root, 'missing-helper', 'warp-linux-cli.mjs')
   writeExec(join(dirs.bin, 'sudo'), [
     "if (process.env.FAKE_SUDO_LOG) require('fs').appendFileSync(process.env.FAKE_SUDO_LOG, process.argv.slice(2).join(' ') + '\\n');",
     "process.stderr.write('sudo: a password is required\\n');",
@@ -445,26 +533,17 @@ test('non-root warpApply tries sudo -n, falls back to a manual command, and neve
   delete process.env.FAKE_SUDO_LOG
   assert.equal(result.ok, false)
   assert.match(result.text, /needs root privileges/)
-  assert.ok(
-    result.text.includes(`sudo ${process.execPath} `),
-    `manual command must use the current node binary:\n${result.text}`,
-  )
-  assert.match(result.text, /warp-linux-cli\.mjs apply --mode KeysOnly --proxy '?http:\/\/\[redacted\]@127\.0\.0\.1:40000'?/)
+  assert.match(result.text, /root-owned helper installed by the WARP Kit installer/)
   assert.ok(!result.text.includes('bob'), 'proxy username must not leak')
   assert.ok(!result.text.includes('pw@'), 'proxy password must not leak')
-  const logged = readText(sudoLog)
-  assert.ok(!logged.includes('bob:pw'), 'proxy credentials must not be passed in argv')
-  assert.ok(logged.includes('[redacted]@127.0.0.1:40000'))
+  assert.equal(existsSync(sudoLog), false, 'unverified helper must be refused before invoking sudo')
   assert.equal(existsSync(join(dirs.warpRoot, 'backups')), false, 'non-root apply must not mutate state')
   assert.equal(existsSync(process.env.FAKE_CALLS), false)
 })
 
-test('non-root warpApply uses pkexec when a display is available', () => {
+test('non-root warpApply refuses pkexec elevation without a verified root-owned helper', () => {
   process.env.DISPLAY = ':0'
-  writeExec(join(dirs.bin, 'sudo'), [
-    "process.stderr.write('sudo: a password is required\\n');",
-    'process.exit(1);',
-  ])
+  process.env.WARPKIT_HELPER_PATH = join(root, 'missing-helper', 'warp-linux-cli.mjs')
   const pkexecLog = join(root, 'pkexec.log')
   process.env.FAKE_PKEXEC_LOG = pkexecLog
   writeExec(join(dirs.bin, 'pkexec'), [
@@ -473,10 +552,9 @@ test('non-root warpApply uses pkexec when a display is available', () => {
   ])
   const result = warp.warpApply({ mode: 'Full' })
   delete process.env.FAKE_PKEXEC_LOG
-  assert.equal(result.ok, true)
-  assert.equal(result.text, 'pkexec-ok')
-  const logged = readText(pkexecLog)
-  assert.match(logged, /warp-linux-cli\.mjs apply --mode Full --proxy http:\/\/127\.0\.0\.1:40000/)
+  assert.equal(result.ok, false)
+  assert.match(result.text, /root-owned helper installed by the WARP Kit installer/)
+  assert.equal(existsSync(pkexecLog), false, 'unverified helper must be refused before invoking pkexec')
   assert.equal(existsSync(process.env.FAKE_CALLS), false)
 })
 
@@ -490,16 +568,88 @@ test('in-place rotation refuses to start when another live reset holds the lock'
     assert.equal(result.ok, false)
     assert.equal(result.code, 3)
     assert.equal(result.busy, true)
-    assert.match(result.text, /A WARP reset is already running; ignoring this request\./)
+    assert.match(result.text, /A WARP route maintenance operation is already running; ignoring this request\./)
     assert.equal(existsSync(process.env.FAKE_CALLS), false)
     assert.ok(existsSync(join(dir, 'warpkit-reset.lock')), 'foreign lock must be left intact')
 
     const asyncResult = await warp.rotateInPlace('KeysOnly', { timeoutMs: 30000 })
     assert.equal(asyncResult.ok, false)
     assert.equal(asyncResult.busy, true)
-    assert.match(asyncResult.text, /A WARP reset is already running; ignoring this request\./)
+    assert.match(asyncResult.text, /A WARP route maintenance operation is already running; ignoring this request\./)
   } finally {
     try { holder.kill('SIGKILL'); } catch (_) {}
+  }
+})
+
+test('local proxy readiness requires a WARP trace (warp=on), not just ip=', () => {
+  process.env.FAKE_TRACE_WARP_OFF = '1'
+  const result = runRotateCommand({ mode: 'KeysOnly', useLocalProxy: true, env: process.env })
+  assert.equal(result.ok, false)
+  assert.match(result.text, /local proxy did not answer; staying on the tunnel\./)
+  assert.doesNotMatch(result.text, /local proxy is listening\./)
+  assert.equal(existsSync(join(dirs.xdgState, 'opencode', 'warpkit-usage-reset')), false)
+  assert.equal(existsSync(join(dirs.xdgState, 'opencode', 'warpkit-reset.lock')), false)
+})
+
+test('reset rejects an invalid --proxy value before touching WARP', () => {
+  const result = runRotateCommand({
+    mode: 'KeysOnly',
+    proxy: 'http://bad host:40000',
+    env: process.env,
+  })
+  assert.equal(result.ok, false)
+  assert.match(result.text, /invalid WARP proxy/)
+  assert.equal(existsSync(process.env.FAKE_CALLS), false)
+})
+
+test('missing opencode CLI keeps OpenCode open instead of closing it for a restart', () => {
+  rmSync(join(dirs.bin, 'opencode'), { force: true })
+  // Hide any host opencode binary (including fixed /usr/local/bin paths) via
+  // an authoritative override while keeping node available for the fakes.
+  process.env.WARPKIT_OPENCODE = join(dirs.bin, 'missing-opencode')
+  process.env.WARPKIT_NO_APP_KILL = '1'
+  process.env.WARPKIT_NO_LAUNCH = '1'
+  const result = runRestartCommand({ mode: 'KeysOnly', env: process.env })
+  assert.equal(result.ok, false)
+  assert.match(result.text, /opencode CLI not found/)
+  assert.match(result.text, /keeping OpenCode open instead of restarting it\./)
+  assert.doesNotMatch(result.text, /closing OpenCode for the fresh restart/)
+  assert.doesNotMatch(result.text, /reopening OpenCode/)
+  assert.equal(existsSync(join(dirs.xdgState, 'opencode', 'warpkit-reset.lock')), false)
+})
+
+test('in-place rotation reclaims a lock whose PID was reused by an unrelated process', () => {
+  const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+  try {
+    const dir = join(dirs.xdgState, 'opencode')
+    mkdirSync(dir, { recursive: true })
+    const lock = join(dir, 'warpkit-reset.lock')
+    writeFileSync(lock, JSON.stringify({
+      pid: holder.pid,
+      mode: 'inplace',
+      startedAt: Date.now(),
+      token: 'old-owner',
+      procStart: '0',
+    }))
+    const result = runRotateCommand({ mode: 'KeysOnly', env: process.env })
+    assert.equal(result.ok, true, result.text)
+    assert.equal(result.busy, undefined)
+    assert.match(result.text, /route maintenance complete\./)
+    assert.equal(existsSync(lock), false)
+    // A live foreign lock without matching process metadata is still left alone.
+    writeFileSync(lock, JSON.stringify({ pid: holder.pid, mode: 'inplace', startedAt: Date.now() }))
+    const busy = runRotateCommand({ mode: 'KeysOnly', env: process.env })
+    assert.equal(busy.code, 3)
+  } finally {
+    try { holder.kill('SIGKILL'); } catch (_) {}
+  }
+})
+
+test('helper CLI rejects options that are missing a value', () => {
+  for (const args of [['dry', '--mode'], ['dry', '--proxy'], ['restore', '--id'], ['apply', '--mode', '--proxy', 'x']]) {
+    const r = runCli(args)
+    assert.equal(r.status, 2, `${args.join(' ')}: ${r.stdout}${r.stderr}`)
+    assert.match(r.stdout, /missing value for --/)
   }
 })
 

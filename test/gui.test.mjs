@@ -35,6 +35,7 @@ function makeGuiContext(opts = {}) {
     versionReads: 0,
     commands: [],
     titlebars: [],
+    reports: [],
   }
 
   const storeValue = {
@@ -88,6 +89,7 @@ function makeGuiContext(opts = {}) {
     }),
     AddCommand: (def) => state.commands.push(def),
     AddTitlebarItem: (def) => state.titlebars.push(def),
+    Notify: (notify) => state.reports.push(notify),
   }
   return { ctx, state }
 }
@@ -204,7 +206,7 @@ test('GUI auto-reset toggle updates local store/signal immediately and reconcile
   assert.equal(toggle.show().icon, 'warp-auto-off')
   assert.ok(state.fires >= 2)
 
-  // Local choice survives an RPC failure.
+  // RPC failure rolls the optimistic toggle back and surfaces the error.
   const failing = makeGuiContext({
     store: 'update',
     rpc: async (_service, method) => {
@@ -212,61 +214,185 @@ test('GUI auto-reset toggle updates local store/signal immediately and reconcile
       throw new Error('network down')
     },
   })
-  factory(failing.ctx)
-  await flush()
-  const failingToggle = byId(failing.state, 'warp-autoreset')
-  await failingToggle.run()
-  assert.equal(failingToggle.show().pressed, false)
-  assert.deepEqual(failing.state.stored, { enabled: false })
+  const origError = console.error
+  console.error = () => {}
+  try {
+    factory(failing.ctx)
+    await flush()
+    const failingToggle = byId(failing.state, 'warp-autoreset')
+    assert.equal(failingToggle.show().pressed, true)
+    await failingToggle.run()
+    assert.equal(failingToggle.show().pressed, true, 'failed RPC must roll back to server truth')
+    assert.deepEqual(failing.state.stored, { enabled: true })
+    assert.ok(failing.state.reports.some((r) => r.variant === 'error' && /could not update cooldown recovery: network down/.test(r.message)))
+  } finally {
+    console.error = origError
+  }
 })
 
-test('GUI reset action posts to the session command route and falls back to RPC', async () => {
+test('GUI route maintenance calls runReset RPC first and reports explicit outcomes', async () => {
   const factory = loadWindowFactory()
 
-  const primary = makeGuiContext({ routed: { id: 'ses ui/1' } })
-  factory(primary.ctx)
-  await flush()
-  const reset = byId(primary.state, 'warp-reset')
-  await reset.run()
-  await primary.state.commands[0].run()
-  assert.equal(primary.state.requestCalls.length, 2)
-  assert.deepEqual(primary.state.requestCalls[0], [
-    'POST',
-    '/api/session/ses%20ui%2F1/command',
-    { name: 'warpkit-warp-restart', text: '' },
-  ])
-  assert.deepEqual(primary.state.rpcCalls.map((c) => c[1]), ['getAutoReset'],
-    'successful POST must not call runReset RPC')
-
-  // Non-ok POST falls back to RpcAsync runReset.
-  const fallback = makeGuiContext({
-    pendingOnly: true,
-    open: [{ id: 'ses_open' }],
-    request: () => ({ ok: false }),
+  const maintained = makeGuiContext({
+    routed: { id: 'ses ui/1' },
+    rpc: async (_service, method) => {
+      if (method === 'runReset') {
+        return { json: { output: { ok: true, busy: false, outcome: 'MAINTAINED', message: 'WARP route maintenance complete.' } } }
+      }
+      return { json: { output: { enabled: true } } }
+    },
   })
+  factory(maintained.ctx)
+  await flush()
+  const reset = byId(maintained.state, 'warp-reset')
+  const outcome = await reset.run()
+  assert.deepEqual(outcome, { ok: true, outcome: 'MAINTAINED', message: 'WARP route maintenance complete.' })
+  assert.equal(maintained.state.requestCalls.length, 0, 'successful RPC must not post a session command')
+  assert.ok(maintained.state.reports.some((r) => r.variant === 'info' && r.message === 'WARP route maintenance complete.'))
+
+  // BUSY is reported distinctly and is not ok.
+  const busy = makeGuiContext({
+    rpc: async (_service, method) => {
+      if (method === 'runReset') {
+        return { json: { output: { ok: false, busy: true, outcome: 'BUSY', message: 'already running' } } }
+      }
+      return { json: { output: { enabled: true } } }
+    },
+  })
+  factory(busy.ctx)
+  await flush()
+  const busyOutcome = await byId(busy.state, 'warp-reset').run()
+  assert.equal(busyOutcome.outcome, 'BUSY')
+  assert.equal(busyOutcome.ok, false)
+  assert.ok(busy.state.reports.some((r) => r.variant === 'warning' && r.message === 'already running'))
+
+  // Invalid RPC payload is an explicit failure, not silent success.
+  const invalid = makeGuiContext({
+    rpc: async (_service, method) => {
+      if (method === 'runReset') return { json: { output: { nope: true } } }
+      return { json: { output: { enabled: true } } }
+    },
+  })
+  const origError = console.error
+  console.error = () => {}
+  try {
+    factory(invalid.ctx)
+    await flush()
+    const invalidOutcome = await byId(invalid.state, 'warp-reset').run()
+    assert.equal(invalidOutcome.ok, false)
+    assert.equal(invalidOutcome.outcome, 'FAILED')
+    assert.ok(invalid.state.reports.some((r) => r.variant === 'error' && /invalid route-maintenance response/.test(r.message)))
+  } finally {
+    console.error = origError
+  }
+})
+
+test('GUI route maintenance falls back to the session command only when RPC throws', async () => {
+  const factory = loadWindowFactory()
+  const rpcThrows = async (_service, method) => {
+    if (method === 'runReset') throw new Error('RPC unavailable')
+    return { json: { output: { enabled: true } } }
+  }
+
+  const fallback = makeGuiContext({ routed: { id: 'ses ui/1' }, rpc: rpcThrows })
   factory(fallback.ctx)
   await flush()
-  await byId(fallback.state, 'warp-reset').run()
+  const outcome = await byId(fallback.state, 'warp-reset').run()
+  assert.deepEqual(outcome, { ok: true, outcome: 'MAINTAINED', message: 'WARP route maintenance requested.' })
   assert.equal(fallback.state.requestCalls.length, 1)
-  assert.deepEqual(fallback.state.rpcCalls.at(-1), ['warp-kit.warp', 'runReset', {}])
+  assert.deepEqual(fallback.state.requestCalls[0], [
+    'POST',
+    '/api/session/ses%20ui%2F1/command',
+    { name: 'warpkit-warp-maintain', text: '' },
+  ])
 
-  // No routed session and Open() empty => straight to RPC fallback.
-  const noSession = makeGuiContext({ routed: null, open: [] })
-  factory(noSession.ctx)
+  // Open() is used when no session is routed.
+  const openFallback = makeGuiContext({ routed: null, open: [{ id: 'ses_open' }], rpc: rpcThrows })
+  factory(openFallback.ctx)
   await flush()
-  await byId(noSession.state, 'warp-reset').run()
-  assert.equal(noSession.state.requestCalls.length, 0)
-  assert.deepEqual(noSession.state.rpcCalls.at(-1), ['warp-kit.warp', 'runReset', {}])
+  await byId(openFallback.state, 'warp-reset').run()
+  assert.deepEqual(openFallback.state.requestCalls[0][1], '/api/session/ses_open/command')
 
-  // Request exception is swallowed and still tries the RPC fallback.
+  // No session => explicit failure, no POST.
+  const noSession = makeGuiContext({ routed: null, open: [], rpc: rpcThrows })
+  const origError = console.error
+  console.error = () => {}
+  try {
+    factory(noSession.ctx)
+    await flush()
+    const noOutcome = await byId(noSession.state, 'warp-reset').run()
+    assert.equal(noOutcome.outcome, 'FAILED')
+    assert.match(noOutcome.message, /Open a session/)
+    assert.equal(noSession.state.requestCalls.length, 0)
+  } finally {
+    console.error = origError
+  }
+
+  // Failed POST => explicit failure with user-visible report.
+  const postFailed = makeGuiContext({ open: [{ id: 'ses_x' }], rpc: rpcThrows, request: () => ({ ok: false }) })
+  console.error = () => {}
+  try {
+    factory(postFailed.ctx)
+    await flush()
+    const failedOutcome = await byId(postFailed.state, 'warp-reset').run()
+    assert.equal(failedOutcome.outcome, 'FAILED')
+    assert.match(failedOutcome.message, /command request failed/)
+    assert.ok(postFailed.state.reports.some((r) => r.variant === 'error'))
+  } finally {
+    console.error = origError
+  }
+
+  // Request exception => explicit failure with detail.
   const requestThrows = makeGuiContext({
     open: [{ id: 'ses_throw' }],
+    rpc: rpcThrows,
     request: () => { throw new Error('POST failed') },
   })
-  factory(requestThrows.ctx)
-  await flush()
-  await byId(requestThrows.state, 'warp-reset').run()
-  assert.deepEqual(requestThrows.state.rpcCalls.at(-1), ['warp-kit.warp', 'runReset', {}])
+  console.error = () => {}
+  try {
+    factory(requestThrows.ctx)
+    await flush()
+    const thrownOutcome = await byId(requestThrows.state, 'warp-reset').run()
+    assert.equal(thrownOutcome.outcome, 'FAILED')
+    assert.match(thrownOutcome.message, /POST failed/)
+  } finally {
+    console.error = origError
+  }
+})
+
+test('GUI verifies required host services and reports malformed sync payloads', async () => {
+  const factory = loadWindowFactory()
+
+  const missingServer = makeGuiContext()
+  const originalGetService = missingServer.ctx.GetService
+  missingServer.ctx.GetService = (name) => (name === 'Server' ? {} : originalGetService(name))
+  assert.throws(() => factory(missingServer.ctx), /host service Server is missing RpcAsync\(\)/)
+
+  const missingCtx = makeGuiContext()
+  delete missingCtx.ctx.GetService
+  assert.throws(() => factory(missingCtx.ctx), /context is missing GetService/)
+
+  const malformed = makeGuiContext({ rpc: () => ({ json: { output: { enabled: 'yes' } } }) })
+  const origError = console.error
+  console.error = () => {}
+  try {
+    factory(malformed.ctx)
+    await flush()
+    assert.ok(malformed.state.reports.some((r) => r.variant === 'error' && /invalid getAutoReset response/.test(r.message)))
+  } finally {
+    console.error = origError
+  }
+
+  const rpcError = makeGuiContext({ rpc: () => { throw new Error('server offline') } })
+  console.error = () => {}
+  try {
+    factory(rpcError.ctx)
+    await flush()
+    assert.equal(byId(rpcError.state, 'warp-autoreset').show().pressed, false)
+    assert.ok(rpcError.state.reports.some((r) => r.variant === 'error' && /server offline/.test(r.message)))
+  } finally {
+    console.error = origError
+  }
 })
 
 test('GUI locale covers every label used and experimental TUI wires the same commands', () => {
@@ -292,4 +418,28 @@ test('GUI locale covers every label used and experimental TUI wires the same com
   assert.match(tui, /append:\s*"home\.footer\.status"/)
   assert.match(tui, /bind:\s*"ctrl\+w"/)
   assert.match(tui, /"Open a session to use WARP Kit"|Open a session to use WARP Kit/)
+})
+
+test('shared RPC contract defines WarpControl and explicit RunResetResult schema', () => {
+  const rpcSource = readFileSync(new URL('../rpc.cjs', import.meta.url), 'utf8')
+  const guiSource = readFileSync(new URL('../gui/init.js', import.meta.url), 'utf8')
+  const methodsFrom = (text) => {
+    const match = text.match(/const WarpControl = Rpc\.define\(\{[\s\S]*?\n\}\)/)
+    assert.ok(match, 'WarpControl contract must exist')
+    return [...match[0].matchAll(/^ {4}([A-Za-z0-9_]+): \{/gm)].map((m) => m[1]).sort()
+  }
+  assert.deepEqual(methodsFrom(rpcSource), ['getAutoReset', 'runReset', 'setAutoReset'])
+  const resultMatch = rpcSource.match(/const RunResetResult = \{[\s\S]*?\n\}/)
+  assert.ok(resultMatch, 'RunResetResult schema must exist')
+  for (const field of ['ok', 'busy', 'outcome', 'message']) {
+    assert.match(resultMatch[0], new RegExp(`${field}:`))
+  }
+  assert.match(resultMatch[0], /enum: \[\"MAINTAINED\", \"BUSY\", \"FAILED\"\]/)
+  assert.doesNotMatch(guiSource, /warpkit-warp-restart|gui-experimental/)
+  assert.match(guiSource, /warpkit-warp-maintain/)
+  assert.throws(
+    () => readFileSync(new URL('../gui-experimental.cjs', import.meta.url), 'utf8'),
+    /ENOENT/,
+    'legacy experimental GUI entrypoint must be removed',
+  )
 })
