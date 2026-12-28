@@ -2,3 +2,8 @@ state.json
 *.log
 node_modules/
 .DS_Store
+.warpkit-installed
+.warpkit-warp-installed
+.warpkit-config-created
+.warpkit-profile-created
+.warpkit-config-backups

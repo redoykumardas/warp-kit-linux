@@ -63,6 +63,10 @@ explicitly by a maintainer before the manual release workflow publishes it.
   to overwrite symlinked rc files or foreign `warpkit` symlinks, creates
   `.profile` when no startup file exists, and enables auto-reset only after
   WARP verification succeeds.
+- Installer reruns ignore its own regular marker files (and `.gitignore`
+  excludes them), including legacy untracked markers from older installs,
+  while still refusing arbitrary untracked files or symlinked markers; pinned
+  upgrades now work after a prior install.
 - Uninstaller removes only installer-recorded config backups, preserves
   unrelated empty `.profile` files, and continues safe cleanup with a non-zero
   exit status when `opencode.json` cannot be parsed.

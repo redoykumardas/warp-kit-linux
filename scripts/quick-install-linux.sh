@@ -116,8 +116,32 @@ if [ -d "$INSTALL_DIR/.git" ]; then
   origin_url="$(git -C "$INSTALL_DIR" remote get-url origin 2>/dev/null || true)"
   [ "$origin_url" = "$REPO_URL" ] || \
     die "$INSTALL_DIR has unexpected git remote '$origin_url' (expected $REPO_URL); refusing to update."
-  if [ -n "$(git -C "$INSTALL_DIR" status --porcelain)" ]; then
-    die "$INSTALL_DIR has local changes; refusing to overwrite. Commit/stash or remove it to install pinned $PINNED_COMMIT."
+  status_entries="$(git -C "$INSTALL_DIR" status --porcelain --untracked-files=all)"
+  if [ -n "$status_entries" ]; then
+    unexpected=""
+    while IFS= read -r entry; do
+      [ -n "$entry" ] || continue
+      case "$entry" in
+        '?? .warpkit-installed'|\
+        '?? .warpkit-warp-installed'|\
+        '?? .warpkit-config-created'|\
+        '?? .warpkit-profile-created'|\
+        '?? .warpkit-config-backups')
+          marker_name="${entry:3}"
+          if [ -L "$INSTALL_DIR/$marker_name" ] || [ ! -f "$INSTALL_DIR/$marker_name" ]; then
+            unexpected="$entry"
+            break
+          fi
+          ;;
+        *)
+          unexpected="$entry"
+          break
+          ;;
+      esac
+    done <<< "$status_entries"
+    if [ -n "$unexpected" ]; then
+      die "$INSTALL_DIR has local changes; refusing to overwrite. Commit/stash or remove it to install pinned $PINNED_COMMIT."
+    fi
   fi
   checkout_pinned
 elif [ -e "$INSTALL_DIR" ] && [ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null || true)" ]; then

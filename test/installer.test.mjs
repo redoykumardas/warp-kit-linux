@@ -944,6 +944,27 @@ test('installer validates the pin, refuses fetch failure, dirty trees, and misma
   assert.equal(readText(join(dirtyDir, 'lib', 'warp.mjs')), '// user local edit\n')
   assert.equal(existsSync(join(dirtyDir, '.warpkit-config-backups')), false)
 
+  // Arbitrary untracked files are local changes too; only known regular
+  // installer markers are tolerated.
+  const untrackedDir = join(root, 'untracked-checkout', 'warp-kit-linux')
+  copyFixture(untrackedDir)
+  rmSync(join(untrackedDir, '.warpkit-installed'), { force: true })
+  git(untrackedDir, ['init', '-q'])
+  git(untrackedDir, ['remote', 'add', 'origin', 'https://example.invalid/never-cloned.git'])
+  git(untrackedDir, ['add', '-A'])
+  git(untrackedDir, ['commit', '-q', '-m', 'fixture'])
+  writeFileSync(join(untrackedDir, 'notes.txt'), 'keep me\n')
+  const untracked = runScript(INSTALL_SCRIPT, [], f, { WARPKIT_INSTALL_DIR: untrackedDir })
+  assert.equal(untracked.status, 1)
+  assert.match(untracked.stderr, /has local changes; refusing to overwrite/)
+  assert.equal(readText(join(untrackedDir, 'notes.txt')), 'keep me\n')
+  rmSync(join(untrackedDir, 'notes.txt'))
+  symlinkSync(join(untrackedDir, 'package.json'), join(untrackedDir, '.warpkit-installed'))
+  const symlinkMarker = runScript(INSTALL_SCRIPT, [], f, { WARPKIT_INSTALL_DIR: untrackedDir })
+  assert.equal(symlinkMarker.status, 1)
+  assert.match(symlinkMarker.stderr, /has local changes; refusing to overwrite/)
+  rmSync(join(untrackedDir, '.warpkit-installed'))
+
   // Clean checkout with a different remote is refused instead of retargeted.
   const wrongDir = join(root, 'wrong-checkout', 'warp-kit-linux')
   copyFixture(wrongDir)
@@ -981,6 +1002,17 @@ test('installer clones and checks out a local pinned commit exactly', () => {
   }
   const config = JSON.parse(readText(configPath(f)))
   assert.deepEqual(config.plugin, [f.installDir])
+
+  // Installer-owned markers (including legacy untracked ones from before
+  // .gitignore added them) must not block a later pinned upgrade.
+  const rerun = runScript(INSTALL_SCRIPT, [], f, {
+    WARPKIT_TEST_REPO_URL: source,
+    WARPKIT_TEST_PINNED_COMMIT: commit,
+  })
+  assert.equal(rerun.status, 0, `${rerun.stdout}\n${rerun.stderr}`)
+  assert.equal(git(f.installDir, ['rev-parse', 'HEAD']), commit)
+  assert.equal(existsSync(join(f.installDir, '.warpkit-installed')), true)
+  assert.equal(existsSync(join(f.installDir, '.warpkit-config-backups')), true)
 })
 
 test('installer refuses a symlinked privileged helper destination before root install', () => {
