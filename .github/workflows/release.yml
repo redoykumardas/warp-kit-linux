@@ -106,10 +106,11 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           npm pack --ignore-scripts --pack-destination dist
-          tar -tzf dist/warp-kit-linux-*.tgz | grep -qx 'package/CHANGELOG.md'
-          tar -tzf dist/warp-kit-linux-*.tgz | grep -qx 'package/gui/plugin.toml'
-          tar -tzf dist/warp-kit-linux-*.tgz | grep -qx 'package/gui/init.js'
-          if tar -tzf dist/warp-kit-linux-*.tgz | grep -Eq 'package/(gui-experimental\.cjs|lib/recovery-state\.mjs|test/)'; then
+          tar -tzf dist/warp-kit-linux-*.tgz > dist/tarball-files.txt
+          grep -qx 'package/CHANGELOG.md' dist/tarball-files.txt
+          grep -qx 'package/gui/plugin.toml' dist/tarball-files.txt
+          grep -qx 'package/gui/init.js' dist/tarball-files.txt
+          if grep -Eq 'package/(gui-experimental\.cjs|lib/recovery-state\.mjs|test/)' dist/tarball-files.txt; then
             echo "tarball contains removed legacy or test files" >&2
             exit 1
           fi
