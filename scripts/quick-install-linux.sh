@@ -8,7 +8,7 @@ set -euo pipefail
 # The installer refuses to run if the pin is not a full 40-hex commit. Rotation
 # requires a reviewed fingerprint/commit change and tests.
 PINNED_REPO_URL="https://github.com/redoykumardas/warp-kit-linux.git"
-PINNED_COMMIT="be82bb80f27ef9a24f01f91a42bfdda4d0b4b4e6"
+PINNED_COMMIT="f9e12fcae0154b37695d7ffa271d8675e764970a"
 
 INSTALL_DIR="${WARPKIT_INSTALL_DIR:-$HOME/.local/share/warp-kit-linux}"
 BIN_DIR="${WARPKIT_BIN_DIR:-$HOME/.local/bin}"
