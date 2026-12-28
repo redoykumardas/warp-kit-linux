@@ -161,6 +161,7 @@ test('CHANGELOG, workflows, and documentation reflect the supported surface and 
     assert.ok(releaseWorkflow.includes(needle), `release workflow missing ${needle}`)
   }
   assert.doesNotMatch(releaseWorkflow, /(?:^|[;&|]\s*)git\s+tag\b/m, 'release workflow must never create tags')
+  assert.ok(releaseWorkflow.includes('refs/tags/$TAG^{commit}'), 'release workflow must compare the tag commit, not the annotated tag object SHA')
 
   const docs = {
     'README.md': readFileSync(join(REPO_ROOT, 'README.md'), 'utf8'),

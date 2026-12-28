@@ -68,7 +68,7 @@ jobs:
         run: |
           set -euo pipefail
           git fetch --quiet --force origin "refs/tags/$TAG:refs/tags/$TAG"
-          test "$(git rev-parse -q --verify "refs/tags/$TAG")" = "$(git rev-parse HEAD)"
+          test "$(git rev-parse -q --verify "refs/tags/$TAG^{commit}")" = "$(git rev-parse HEAD)"
           # Require an annotated tag object so tags cannot be silently moved by
           # a lightweight tag update; the release must point at an existing tag.
           test "$(git cat-file -t "refs/tags/$TAG")" = "tag"
