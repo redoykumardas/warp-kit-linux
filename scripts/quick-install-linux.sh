@@ -5,10 +5,10 @@
 set -euo pipefail
 
 # Immutable source pin. Installs only this commit (never mutable origin/main).
-# Updated in a follow-up commit once the pinned commit itself exists; the
-# installer refuses to run if the pin is not a full 40-hex commit.
+# The installer refuses to run if the pin is not a full 40-hex commit. Rotation
+# requires a reviewed fingerprint/commit change and tests.
 PINNED_REPO_URL="https://github.com/redoykumardas/warp-kit-linux.git"
-PINNED_COMMIT="0000000000000000000000000000000000000000"
+PINNED_COMMIT="be82bb80f27ef9a24f01f91a42bfdda4d0b4b4e6"
 
 INSTALL_DIR="${WARPKIT_INSTALL_DIR:-$HOME/.local/share/warp-kit-linux}"
 BIN_DIR="${WARPKIT_BIN_DIR:-$HOME/.local/bin}"
