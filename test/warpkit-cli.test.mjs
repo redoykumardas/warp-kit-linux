@@ -145,6 +145,7 @@ beforeEach(() => {
     WARP_KIT_STATE_DIR: dirs.stateDir,
     WARPKIT_WARP_STATE_DIR: dirs.warpState,
     WARPKIT_SYSTEM_ROOT: dirs.warpRoot,
+    WARPKIT_HELPER_PATH: join(root, 'missing-helper', 'warp-linux-cli.mjs'),
     WARPKIT_FAST_TIMING: '1',
     HTTPS_PROXY: 'http://127.0.0.1:40000',
     HTTP_PROXY: 'http://127.0.0.1:40000',
